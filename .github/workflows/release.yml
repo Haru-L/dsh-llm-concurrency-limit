@@ -1,0 +1,69 @@
+name: 发布插件包
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 运行单元测试
+        run: pnpm test
+
+      - name: 校验 tag 与 package.json 版本一致
+        run: |
+          package_version="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "v$package_version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME 与 package.json 的版本 $package_version 不一致，请使用 v$package_version。"
+            exit 1
+          fi
+
+      - name: 生成插件包、源码包和校验文件
+        run: |
+          set -euo pipefail
+          package_version="$(node -p "require('./package.json').version")"
+          plugin_name="dsh-llm-concurrency-limit"
+          mkdir -p dist
+          pnpm pack --out "dist/${plugin_name}-${package_version}.tgz"
+          git archive --format=tar.gz \
+            --prefix="${plugin_name}-${package_version}/" \
+            -o "dist/${plugin_name}-${package_version}-source.tar.gz" HEAD
+          cd dist
+          sha256sum "${plugin_name}-${package_version}.tgz" \
+            "${plugin_name}-${package_version}-source.tar.gz" > SHA256SUMS
+
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --verify-tag \
+              --generate-notes
+          fi

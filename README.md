@@ -77,3 +77,13 @@ pnpm run test:integration  # 使用当前 DSH 的真实 Cordis / LlmRuntime
 ```
 
 `test:integration` 依赖 DSH 会话环境中的 `DSH_NODE_EXECUTABLE` 和 `DSH_INSTALL_DIR`。
+
+## 发布
+
+推送与 `package.json` 版本匹配的 tag（例如 `v1.0.0`）后，[发布工作流](.github/workflows/release.yml)会运行单元测试并创建或更新 GitHub Release，上传：
+
+- `dsh-llm-concurrency-limit-<version>.tgz`：`pnpm pack` 生成的插件包，可用 `dsh plugin add ./dsh-llm-concurrency-limit-<version>.tgz` 安装。
+- `dsh-llm-concurrency-limit-<version>-source.tar.gz`：`git archive` 生成的源码包。
+- `SHA256SUMS`：上述两个文件的 SHA-256 校验值。
+
+tag 必须是 `v` 加 `package.json` 的 `version`，否则工作流会失败。工作流只运行不依赖已安装 DSH 的单元测试；`pnpm run test:integration` 仍需在本机 DSH 环境中运行。仓库的 Actions 需要允许 `GITHUB_TOKEN` 写入 Contents。
