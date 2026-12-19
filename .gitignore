@@ -1,0 +1,29 @@
+# 依赖
+node_modules/
+.pnpm-store/
+
+# 打包产物
+*.tgz
+
+# 本地视觉验收证据
+docs/visual-verification/
+docs/visual-verification.md
+
+# 本地环境变量
+.env
+.env.*
+!.env.example
+
+# 日志与测试覆盖率
+*.log
+pnpm-debug.log*
+coverage/
+.nyc_output/
+
+# 编辑器与系统文件
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

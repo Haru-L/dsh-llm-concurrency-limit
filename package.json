@@ -1,0 +1,50 @@
+{
+  "name": "@local/dsh-llm-concurrency-limit",
+  "version": "1.0.0",
+  "private": true,
+  "description": "按 DSH provider 路由 ID 限制同时进行的模型请求，并将超限请求排队。",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.20.1"
+  },
+  "scripts": {
+    "test": "node --test test/limiter.test.js test/client.test.js test/client-interaction.test.js",
+    "test:integration": "ELECTRON_RUN_AS_NODE=1 \"$DSH_NODE_EXECUTABLE\" --test test/dsh.integration.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
+    }
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

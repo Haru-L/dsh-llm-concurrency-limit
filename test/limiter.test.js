@@ -1,0 +1,575 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { apply } from '../index.js'
+
+function deferred() {
+  let resolve
+  const promise = new Promise(resolvePromise => {
+    resolve = resolvePromise
+  })
+  return { promise, resolve }
+}
+
+function nextTurn() {
+  return new Promise(resolve => setImmediate(resolve))
+}
+
+function volatileCell(initial) {
+  let value = initial
+  return {
+    get() {
+      return value
+    },
+    set(next) {
+      value = next
+    },
+  }
+}
+
+async function until(predicate, label = '条件') {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (predicate()) return
+    await nextTurn()
+  }
+  assert.fail(`等待超时：${label}`)
+}
+
+function setup(config = {}) {
+  let listener
+  let volatileListener
+  let service
+  const cleanups = []
+  const logs = []
+  const commands = []
+  const ctx = {
+    on(event, candidate) {
+      if (event === 'llm/stream') listener = candidate
+      else if (event === 'loader/volatile-update') volatileListener = candidate
+      else assert.fail(`意外的监听事件：${event}`)
+      return () => {
+        if (listener === candidate) listener = undefined
+        if (volatileListener === candidate) volatileListener = undefined
+      }
+    },
+    effect(create) {
+      const cleanup = create()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+      return cleanup
+    },
+    provide(name, value) {
+      assert.equal(name, 'llmConcurrencyLimit')
+      service = value
+      return () => {
+        service = undefined
+      }
+    },
+    logger: {
+      debug(message) {
+        logs.push(String(message))
+      },
+    },
+    inject(names, callback) {
+      if (names.length === 1 && names[0] === 'commands') {
+        callback({
+          commands: {
+            register(definition) {
+              commands.push(definition)
+              return () => {}
+            },
+          },
+        })
+      }
+      return () => {}
+    },
+  }
+  apply(ctx, config)
+  return {
+    stream(options, next) {
+      assert.ok(listener, '插件应已注册 llm/stream 监听器')
+      return listener(options, next)
+    },
+    dispose() {
+      for (const cleanup of cleanups.splice(0).reverse()) cleanup()
+      listener = undefined
+      volatileListener = undefined
+      service = undefined
+    },
+    get listening() {
+      return listener !== undefined
+    },
+    emitConfigChange() {
+      assert.ok(volatileListener, '插件应监听 volatile 配置更新')
+      volatileListener()
+    },
+    snapshot() {
+      assert.ok(service, '插件应提供只读快照服务')
+      return service.snapshot()
+    },
+    commands,
+    logs,
+  }
+}
+
+async function collect(iterable) {
+  const chunks = []
+  for await (const chunk of iterable) chunks.push(chunk)
+  return chunks
+}
+
+function gatedStream(label, log, gate) {
+  return (async function* () {
+    log.push(`start:${label}`)
+    try {
+      yield `chunk:${label}`
+      await gate.promise
+      yield `end:${label}`
+    } finally {
+      log.push(`done:${label}`)
+    }
+  })()
+}
+
+test('同一 provider 按 FIFO 限制并发，其他 provider 互不影响', async () => {
+  const harness = setup({ limits: { alpha: 1 } })
+  const log = []
+  const gates = {
+    a1: deferred(), a2: deferred(), a3: deferred(), b1: deferred(),
+  }
+
+  const a1 = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a1', log, gates.a1)))
+  await until(() => log.includes('start:a1'))
+
+  const b1 = collect(harness.stream({ provider: 'beta' }, () => gatedStream('b1', log, gates.b1)))
+  await until(() => log.includes('start:b1'))
+
+  const a2 = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a2', log, gates.a2)))
+  const a3 = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a3', log, gates.a3)))
+  await nextTurn()
+  assert.equal(log.includes('start:a2'), false)
+  assert.equal(log.includes('start:a3'), false)
+
+  gates.a1.resolve()
+  await a1
+  await until(() => log.includes('start:a2'))
+  assert.equal(log.includes('start:a3'), false)
+
+  gates.a2.resolve()
+  await a2
+  await until(() => log.includes('start:a3'))
+  assert.equal(log.includes('start:a3'), true)
+
+  gates.a3.resolve()
+  gates.b1.resolve()
+  await Promise.all([a3, b1])
+  assert.deepEqual(
+    log.filter(line => line.startsWith('start:')),
+    ['start:a1', 'start:b1', 'start:a2', 'start:a3'],
+  )
+})
+
+test('defaultLimit 用于未列出的 provider，显式 limits 覆盖默认值', async () => {
+  const harness = setup({ defaultLimit: 1, limits: { alpha: 2 } })
+  const log = []
+  const gates = {
+    a1: deferred(), a2: deferred(), a3: deferred(), b1: deferred(), b2: deferred(),
+  }
+
+  const a1 = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a1', log, gates.a1)))
+  const a2 = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a2', log, gates.a2)))
+  await until(() => log.includes('start:a1') && log.includes('start:a2'))
+
+  const a3 = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a3', log, gates.a3)))
+  const b1 = collect(harness.stream({ provider: 'beta' }, () => gatedStream('b1', log, gates.b1)))
+  await until(() => log.includes('start:b1'))
+  const b2 = collect(harness.stream({ provider: 'beta' }, () => gatedStream('b2', log, gates.b2)))
+  await nextTurn()
+  assert.equal(log.includes('start:a3'), false)
+  assert.equal(log.includes('start:b2'), false)
+
+  gates.a1.resolve()
+  await a1
+  await until(() => log.includes('start:a3'))
+  gates.b1.resolve()
+  await b1
+  await until(() => log.includes('start:b2'))
+
+  gates.a2.resolve()
+  gates.a3.resolve()
+  gates.b2.resolve()
+  await Promise.all([a2, a3, b2])
+})
+
+test('未列出且没有 defaultLimit 的 provider 不受限制', async () => {
+  const harness = setup({ limits: { alpha: 1 } })
+  const log = []
+  const gate = deferred()
+  const next = async function* () {
+    log.push('start')
+    await gate.promise
+    yield 'done'
+  }
+  const first = collect(harness.stream({ provider: 'beta' }, next))
+  const second = collect(harness.stream({ provider: 'beta' }, next))
+  await until(() => log.length === 2)
+  gate.resolve()
+  assert.deepEqual(await Promise.all([first, second]), [['done'], ['done']])
+})
+
+test('可选上限显式为 null 时按未设置处理', async () => {
+  const harness = setup({ defaultLimit: null, limits: { alpha: null } })
+  const log = []
+  const gate = deferred()
+  const next = async function* () {
+    log.push('start')
+    await gate.promise
+    yield 'done'
+  }
+  const first = collect(harness.stream({ provider: 'alpha' }, next))
+  const second = collect(harness.stream({ provider: 'alpha' }, next))
+  await until(() => log.length === 2)
+  gate.resolve()
+  await Promise.all([first, second])
+})
+
+test('排队时取消会移出队列，已经取消的请求不会启动 provider 调用', async () => {
+  const harness = setup({ limits: { alpha: 1 } })
+  const log = []
+  const gate = deferred()
+  const first = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a1', log, gate)))
+  await until(() => log.includes('start:a1'))
+
+  const queuedController = new AbortController()
+  const queued = collect(harness.stream(
+    { provider: 'alpha', signal: queuedController.signal },
+    () => gatedStream('a2', log, deferred()),
+  ))
+  await nextTurn()
+  queuedController.abort(new Error('排队取消'))
+  await assert.rejects(queued, /排队取消/)
+
+  const readyController = new AbortController()
+  readyController.abort(new Error('提前取消'))
+  const alreadyAborted = collect(harness.stream(
+    { provider: 'alpha', signal: readyController.signal },
+    () => gatedStream('a4', log, deferred()),
+  ))
+  await assert.rejects(alreadyAborted, /提前取消/)
+
+  const nextGate = deferred()
+  const nextRequest = collect(harness.stream(
+    { provider: 'alpha' },
+    () => gatedStream('a3', log, nextGate),
+  ))
+  await nextTurn()
+  assert.deepEqual(log.filter(line => line.startsWith('start:')), ['start:a1'])
+
+  gate.resolve()
+  await first
+  await until(() => log.includes('start:a3'))
+  nextGate.resolve()
+  await nextRequest
+  assert.equal(log.includes('start:a2'), false)
+  assert.equal(log.includes('start:a4'), false)
+})
+
+test('流抛错或同步失败后仍会释放名额', async () => {
+  const harness = setup({ limits: { alpha: 1 } })
+  const log = []
+  const failureGate = deferred()
+  const failing = collect(harness.stream({ provider: 'alpha' }, async function* () {
+    log.push('start:fail')
+    await failureGate.promise
+    throw new Error('boom')
+  }))
+  await until(() => log.includes('start:fail'))
+  failureGate.resolve()
+  await assert.rejects(failing, /boom/)
+
+  const syncFailure = collect(harness.stream({ provider: 'alpha' }, () => {
+    log.push('start:sync')
+    throw new Error('sync boom')
+  }))
+  await assert.rejects(syncFailure, /sync boom/)
+
+  const gate = deferred()
+  const ok = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('ok', log, gate)))
+  await until(() => log.includes('start:ok'))
+  gate.resolve()
+  assert.deepEqual(await ok, ['chunk:ok', 'end:ok'])
+  assert.deepEqual(
+    log.filter(line => line.startsWith('start:')),
+    ['start:fail', 'start:sync', 'start:ok'],
+  )
+})
+
+test('消费者提前关闭流会释放名额', async () => {
+  const harness = setup({ limits: { alpha: 1 } })
+  const log = []
+  const firstGate = deferred()
+  const iterator = harness.stream(
+    { provider: 'alpha' },
+    () => gatedStream('first', log, firstGate),
+  )[Symbol.asyncIterator]()
+  assert.equal((await iterator.next()).value, 'chunk:first')
+
+  const secondGate = deferred()
+  const second = collect(harness.stream(
+    { provider: 'alpha' },
+    () => gatedStream('second', log, secondGate),
+  ))
+  await nextTurn()
+  assert.equal(log.includes('start:second'), false)
+
+  await iterator.return()
+  await until(() => log.includes('start:second'))
+  secondGate.resolve()
+  await second
+})
+
+test('收到 finish 分片但流尚未结束时不会提前释放名额', async () => {
+  const harness = setup({ limits: { alpha: 1 } })
+  const log = []
+  const tail = deferred()
+  const first = harness.stream({ provider: 'alpha' }, async function* () {
+    log.push('start:first')
+    yield 'finish'
+    await tail.promise
+  })[Symbol.asyncIterator]()
+  assert.equal((await first.next()).value, 'finish')
+
+  const secondGate = deferred()
+  const second = collect(harness.stream(
+    { provider: 'alpha' },
+    () => gatedStream('second', log, secondGate),
+  ))
+  await nextTurn()
+  assert.equal(log.includes('start:second'), false)
+
+  tail.resolve()
+  assert.deepEqual(await first.next(), { value: undefined, done: true })
+  await until(() => log.includes('start:second'))
+  secondGate.resolve()
+  await second
+})
+
+test('只读快照和 debug 日志反映当前占用、排队数与限额', async () => {
+  const harness = setup({ limits: { alpha: 1 } })
+  const log = []
+  const gates = { a1: deferred(), a2: deferred(), a3: deferred() }
+  assert.deepEqual(harness.snapshot(), {
+    scheduling: 'fifo',
+    defaultLimit: null,
+    providers: [{ provider: 'alpha', limit: 1, active: 0, queued: 0, oldestWaitMs: null }],
+  })
+
+  const first = collect(harness.stream(
+    { provider: 'alpha' },
+    () => gatedStream('a1', log, gates.a1),
+  ))
+  await until(() => log.includes('start:a1'))
+  assert.equal(harness.snapshot().providers[0].active, 1)
+
+  const second = collect(harness.stream(
+    { provider: 'alpha' },
+    () => gatedStream('a2', log, gates.a2),
+  ))
+  const third = collect(harness.stream(
+    { provider: 'alpha' },
+    () => gatedStream('a3', log, gates.a3),
+  ))
+  await until(() => harness.snapshot().providers[0].queued === 2)
+  const snapshot = harness.snapshot().providers[0]
+  assert.equal(snapshot.limit, 1)
+  assert.equal(snapshot.active, 1)
+  assert.equal(snapshot.queued, 2)
+  assert.ok(snapshot.oldestWaitMs >= 0)
+
+  gates.a1.resolve()
+  await first
+  await until(() => log.includes('start:a2'))
+  gates.a2.resolve()
+  await second
+  await until(() => log.includes('start:a3'))
+  gates.a3.resolve()
+  await third
+  assert.deepEqual(harness.snapshot().providers[0], {
+    provider: 'alpha', limit: 1, active: 0, queued: 0, oldestWaitMs: null,
+  })
+
+  assert.ok(harness.logs.some(line => line.includes('queued provider=alpha')))
+  assert.ok(harness.logs.some(line => line.includes('acquired provider=alpha')))
+  assert.ok(harness.logs.some(line => line.includes('released provider=alpha')))
+})
+
+test('volatile 限额更新会立即唤醒排队请求，并阻止降低上限后的超额启动', async () => {
+  const defaultLimit = volatileCell(1)
+  const limits = volatileCell({})
+  const harness = setup({ defaultLimit, limits })
+  const log = []
+  const gates = {
+    a1: deferred(), a2: deferred(), a3: deferred(), a4: deferred(),
+  }
+
+  const first = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a1', log, gates.a1)))
+  await until(() => log.includes('start:a1'))
+  const second = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a2', log, gates.a2)))
+  const third = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a3', log, gates.a3)))
+  await until(() => harness.snapshot().providers[0].queued === 2)
+
+  defaultLimit.set(2)
+  harness.emitConfigChange()
+  await until(() => log.includes('start:a2'))
+  assert.equal(harness.snapshot().providers[0].active, 2)
+  assert.equal(harness.snapshot().providers[0].queued, 1)
+  assert.equal(harness.snapshot().providers[0].limit, 2)
+
+  defaultLimit.set(undefined)
+  harness.emitConfigChange()
+  await until(() => log.includes('start:a3'))
+  assert.equal(harness.snapshot().providers[0].active, 3)
+  assert.equal(harness.snapshot().providers[0].limit, null)
+
+  defaultLimit.set(1)
+  harness.emitConfigChange()
+  const fourth = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a4', log, gates.a4)))
+  await until(() => harness.snapshot().providers[0].queued === 1)
+  assert.equal(log.includes('start:a4'), false)
+
+  gates.a1.resolve()
+  await first
+  await nextTurn()
+  assert.equal(log.includes('start:a4'), false)
+  gates.a2.resolve()
+  await second
+  await nextTurn()
+  assert.equal(log.includes('start:a4'), false)
+
+  gates.a3.resolve()
+  await third
+  await until(() => log.includes('start:a4'))
+  gates.a4.resolve()
+  await fourth
+  assert.equal(harness.snapshot().providers[0].active, 0)
+  assert.equal(harness.snapshot().providers[0].queued, 0)
+})
+
+test('fair 模式优先交互请求并按会话轮转', async () => {
+  const harness = setup({ limits: { alpha: 1 }, scheduling: 'fair' })
+  const log = []
+  const gates = {
+    a1: deferred(), a2: deferred(), a3: deferred(), b1: deferred(), bg: deferred(),
+  }
+  const start = (label, sessionId, extra = {}) => collect(harness.stream(
+    { provider: 'alpha', sessionId, ...extra },
+    () => gatedStream(label, log, gates[label]),
+  ))
+
+  const a1 = start('a1', 'A')
+  await until(() => log.includes('start:a1'))
+  const bg = start('bg', 'B', { purpose: 'compaction' })
+  const a2 = start('a2', 'A')
+  const a3 = start('a3', 'A')
+  const b1 = start('b1', 'B')
+  await until(() => harness.snapshot().providers[0].queued === 4)
+
+  gates.a1.resolve()
+  await a1
+  await until(() => log.includes('start:b1'))
+  assert.equal(log.includes('start:bg'), false)
+  assert.equal(log.includes('start:a2'), false)
+
+  gates.b1.resolve()
+  await b1
+  await until(() => log.includes('start:a2'))
+  assert.equal(log.includes('start:bg'), false)
+  assert.equal(log.includes('start:a3'), false)
+
+  gates.a2.resolve()
+  await a2
+  await until(() => log.includes('start:a3'))
+  assert.equal(log.includes('start:bg'), false)
+
+  gates.a3.resolve()
+  await a3
+  await until(() => log.includes('start:bg'))
+  gates.bg.resolve()
+  await bg
+})
+
+test('/llm-concurrency 命令返回当前调度、限额与排队状态', async () => {
+  const harness = setup({ defaultLimit: 2, limits: { alpha: 1 } })
+  const [command] = harness.commands
+  assert.ok(command, '存在 commands 服务时应注册 /llm-concurrency')
+  assert.equal(command.name, 'llm-concurrency')
+
+  let result = command.handler({})
+  assert.equal(result.kind, 'success')
+  assert.match(result.text, /scheduling=fifo/)
+  assert.match(result.text, /defaultLimit=2/)
+  assert.match(result.text, /alpha: limit=1, active=0, queued=0, oldestWait=-/)
+
+  const log = []
+  const gates = { a1: deferred(), a2: deferred() }
+  const first = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a1', log, gates.a1)))
+  await until(() => log.includes('start:a1'))
+  const second = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a2', log, gates.a2)))
+  await until(() => harness.snapshot().providers[0].queued === 1)
+
+  result = command.handler({})
+  assert.match(result.text, /alpha: limit=1, active=1, queued=1, oldestWait=\d+ms/)
+
+  gates.a1.resolve()
+  await first
+  await until(() => log.includes('start:a2'))
+  gates.a2.resolve()
+  await second
+})
+
+test('插件卸载时放行排队请求，活跃请求继续，之后的流不再等待旧队列', async () => {
+  const harness = setup({ limits: { alpha: 1 } })
+  const log = []
+  const gates = { a1: deferred(), a2: deferred(), a3: deferred(), late: deferred() }
+  const first = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a1', log, gates.a1)))
+  await until(() => log.includes('start:a1'))
+  const second = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a2', log, gates.a2)))
+  const third = collect(harness.stream({ provider: 'alpha' }, () => gatedStream('a3', log, gates.a3)))
+  await until(() => harness.snapshot().providers[0].queued === 2)
+
+  const lateIterable = harness.stream({ provider: 'alpha' }, () => gatedStream('late', log, gates.late))
+  harness.dispose()
+  assert.equal(harness.listening, false)
+
+  await until(() => log.includes('start:a2') && log.includes('start:a3'))
+  const late = collect(lateIterable)
+  await until(() => log.includes('start:late'))
+
+  gates.a1.resolve()
+  gates.a2.resolve()
+  gates.a3.resolve()
+  gates.late.resolve()
+  await Promise.all([first, second, third, late])
+})
+
+test('配置非法时插件在注册监听前失败', () => {
+  const invalid = [
+    { limits: { alpha: 0 } },
+    { limits: { alpha: 1.5 } },
+    { limits: { alpha: Number.POSITIVE_INFINITY } },
+    { limits: { alpha: '2' } },
+    { limits: [] },
+    { limits: { ' ': 1 } },
+    { defaultLimit: -1 },
+    { scheduling: 'lifo' },
+    { unknown: true },
+  ]
+  for (const config of invalid) {
+    assert.throws(() => setup(config), /正整数|必须|不能为空|未知配置字段/)
+  }
+})
+
+test('插件卸载时撤销 llm/stream 监听', () => {
+  const harness = setup({ limits: { alpha: 1 } })
+  assert.equal(harness.listening, true)
+  harness.dispose()
+  assert.equal(harness.listening, false)
+})

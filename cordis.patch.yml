@@ -1,0 +1,5 @@
+# 初始配置不设置上限；按需在插件配置中添加 limits 和 defaultLimit。
+- insert:
+    - id: llm-concurrency-limit
+      name: '@local/dsh-llm-concurrency-limit'
+      config: {}
