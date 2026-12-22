@@ -442,3 +442,17 @@ test('fair 调度在真实 LlmRuntime 上优先交互请求并按 sessionId 轮�
   adapter.gate(3).resolve()
   await Promise.all([active, background, secondA, firstB])
 })
+
+test('真实 LlmRuntime 在上次请求结束后仍受 RPM 限制', async t => {
+  const { ctx, llm, adapter } = await setup(t, { rpmLimits: { fake: 1 } })
+  await collect(llm.stream(request()))
+  const controller = new AbortController()
+  const second = collect(llm.stream(request('fake', controller.signal)))
+  const snapshot = () => ctx.get('llmConcurrencyLimit').snapshot().providers[0]
+  await waitFor(() => snapshot().queued === 1, 'RPM 队列')
+  assert.equal(snapshot().active, 0)
+  assert.equal(snapshot().rpmUsed, 1)
+  assert.equal(adapter.seen.length, 1)
+  controller.abort(new Error('取消等待'))
+  await assert.rejects(second, /取消等待/)
+})

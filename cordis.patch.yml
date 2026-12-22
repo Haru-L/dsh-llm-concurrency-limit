@@ -1,4 +1,4 @@
-# 初始配置不设置上限；按需在插件配置中添加 limits 和 defaultLimit。
+# 初始配置不设置上限；按需在插件配置中设置并发和 RPM 上限。
 - insert:
     - id: llm-concurrency-limit
       name: '@local/dsh-llm-concurrency-limit'

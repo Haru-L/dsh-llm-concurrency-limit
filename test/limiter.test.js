@@ -359,7 +359,8 @@ test('只读快照和 debug 日志反映当前占用、排队数与限额', asyn
   assert.deepEqual(harness.snapshot(), {
     scheduling: 'fifo',
     defaultLimit: null,
-    providers: [{ provider: 'alpha', limit: 1, active: 0, queued: 0, oldestWaitMs: null }],
+    defaultRpm: null,
+    providers: [{ provider: 'alpha', limit: 1, rpmLimit: null, rpmUsed: 0, active: 0, queued: 0, oldestWaitMs: null }],
   })
 
   const first = collect(harness.stream(
@@ -393,7 +394,7 @@ test('只读快照和 debug 日志反映当前占用、排队数与限额', asyn
   gates.a3.resolve()
   await third
   assert.deepEqual(harness.snapshot().providers[0], {
-    provider: 'alpha', limit: 1, active: 0, queued: 0, oldestWaitMs: null,
+    provider: 'alpha', limit: 1, rpmLimit: null, rpmUsed: 0, active: 0, queued: 0, oldestWaitMs: null,
   })
 
   assert.ok(harness.logs.some(line => line.includes('queued provider=alpha')))
@@ -559,6 +560,10 @@ test('配置非法时插件在注册监听前失败', () => {
     { limits: [] },
     { limits: { ' ': 1 } },
     { defaultLimit: -1 },
+    { defaultRpm: 0 },
+    { rpmLimits: { alpha: 1.5 } },
+    { rpmLimits: { ' ': 1 } },
+    { rpmLimits: [] },
     { scheduling: 'lifo' },
     { unknown: true },
   ]
@@ -572,4 +577,80 @@ test('插件卸载时撤销 llm/stream 监听', () => {
   assert.equal(harness.listening, true)
   harness.dispose()
   assert.equal(harness.listening, false)
+})
+
+test('RPM 按 provider 滚动计数，流结束不退还额度，错开的请求分别到期', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const harness = setup({ defaultRpm: 1, rpmLimits: { alpha: 2 } })
+  const run = provider => collect(harness.stream({ provider }, () => ['ok']))
+  await run('alpha')
+  t.mock.timers.tick(10_000)
+  await Promise.all([run('alpha'), run('beta')])
+  const waiting = [run('alpha'), run('alpha'), run('beta')]
+  const status = () => harness.snapshot().providers.map(p => [p.provider, p.rpmUsed, p.queued])
+  assert.match(harness.commands[0].handler().text, /defaultRpm=1[\s\S]*rpm=2\/2/)
+  t.mock.timers.tick(49_999)
+  await nextTurn()
+  assert.deepEqual(status(), [['alpha', 2, 2], ['beta', 1, 1]])
+  t.mock.timers.tick(1)
+  await nextTurn()
+  assert.deepEqual(status(), [['alpha', 2, 1], ['beta', 1, 1]])
+  t.mock.timers.tick(10_000)
+  await Promise.all(waiting)
+  t.mock.timers.tick(60_000)
+  assert.deepEqual(status(), [['alpha', 0, 0], ['beta', 0, 0]])
+})
+
+test('并发和 RPM 同时满足才启动，排队或放行后启动前取消不计次', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const harness = setup({ defaultLimit: 1, defaultRpm: 1 })
+  const hold = deferred()
+  const run = signal => collect(harness.stream({ provider: 'a', signal }, () => gatedStream('a', [], hold)))
+  const aborted = new AbortController()
+  const cancelled = run(aborted.signal)
+  aborted.abort()
+  await assert.rejects(cancelled, { name: 'AbortError' })
+  const first = run()
+  const controller = new AbortController()
+  const queued = run(controller.signal)
+  const second = run()
+  controller.abort()
+  await assert.rejects(queued, { name: 'AbortError' })
+  assert.equal(harness.snapshot().providers[0].rpmUsed, 1)
+  t.mock.timers.tick(60_000)
+  assert.equal(harness.snapshot().providers[0].queued, 1)
+  hold.resolve()
+  await Promise.all([first, second])
+  assert.equal(harness.snapshot().providers[0].rpmUsed, 1)
+})
+
+test('同时到达的请求预留 RPM，失败计次，热更新和卸载唤醒队列', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const defaultRpm = volatileCell(1)
+  const rpmLimits = volatileCell({})
+  const harness = setup({ defaultRpm, rpmLimits })
+  const run = () => collect(harness.stream({ provider: 'a' }, () => ['ok']))
+  const failure = collect(harness.stream({ provider: 'a' }, () => { throw new Error('failed') }))
+  const second = run()
+  const third = run()
+  await assert.rejects(failure, /failed/)
+  assert.equal(harness.snapshot().providers[0].queued, 2)
+  t.mock.timers.tick(1000)
+  rpmLimits.set({ a: 2 })
+  harness.emitConfigChange()
+  await second
+  rpmLimits.set({})
+  harness.emitConfigChange()
+  t.mock.timers.tick(59_000)
+  assert.equal(harness.snapshot().providers[0].queued, 1)
+  defaultRpm.set(undefined)
+  harness.emitConfigChange()
+  await third
+  defaultRpm.set(1)
+  harness.emitConfigChange()
+  await run()
+  const waiting = run()
+  assert.equal(harness.snapshot().providers[0].queued, 1)
+  harness.dispose()
+  await waiting
 })

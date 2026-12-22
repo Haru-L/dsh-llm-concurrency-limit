@@ -87,6 +87,7 @@ test('配置页可编辑默认上限、provider 上限与调度方式并提交�
       value: {
         defaultLimit: 2,
         limits: { 'deepseek-account': 1 },
+        rpmLimits: { 'deepseek-account': 4, other: 5 },
         scheduling: 'fifo',
       },
       base: undefined,
@@ -116,6 +117,15 @@ test('配置页可编辑默认上限、provider 上限与调度方式并提交�
   assert.ok(limitInput)
   assert.equal(limitInput.value, '1')
 
+  const rpmInput = container.querySelector('[aria-label="RPM #1"]')
+  assert.equal(rpmInput.value, '4')
+  assert.equal(container.querySelector('[aria-label="RPM #2"]').value, '5')
+  assert.equal(container.querySelector('[aria-label="并发数 #2"]').value, '')
+  await act(async () => changeInput(rpmInput, '0'))
+  assert.match(container.textContent, /RPM 上限必须是正整数/)
+  await act(async () => changeInput(rpmInput, ''))
+  await act(async () => changeInput(container.querySelector('input[id$="-defaultRpm"]'), '30'))
+
   const select = container.querySelector('select')
   assert.ok(select)
   assert.equal(select.value, 'fifo')
@@ -142,6 +152,8 @@ test('配置页可编辑默认上限、provider 上限与调度方式并提交�
   assert.deepEqual(calls, [[
     { op: 'set', path: ['defaultLimit'], value: 3 },
     { op: 'set', path: ['limits'], value: { 'deepseek-account': 2 } },
+    { op: 'set', path: ['defaultRpm'], value: 30 },
+    { op: 'set', path: ['rpmLimits'], value: { other: 5 } },
     { op: 'set', path: ['scheduling'], value: 'fair' },
   ]])
   assert.match(container.textContent, /已保存/)

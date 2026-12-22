@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "模型请求并发限制",
-    "description": "当某个 DSH provider 达到并发请求上限时，将新的模型请求排队。上限按 provider 路由 ID 计算，覆盖当前 DSH 进程内所有经 llm/stream 的模型调用。在「插件」→「已安装」中打开「模型请求并发限制」行的配置，设置 limits、defaultLimit 和调度方式；未设上限的 provider 不受限制。可输入 /llm-concurrency 查看实时排队状态。已有 llm-retry 重试的请求会重新排队。"
+    "description": "当某个 DSH provider 达到并发或每分钟请求数（RPM）上限时，将新的模型请求排队。上限按 provider 路由 ID 计算，覆盖当前 DSH 进程内所有经 llm/stream 的模型调用。在「插件」→「已安装」中打开「模型请求并发限制」行的配置，设置默认上限、各 provider 的上限和调度方式；未设上限的 provider 不受限制。可输入 /llm-concurrency 查看实时排队状态。已有 llm-retry 重试的请求会重新排队。"
   }
 }

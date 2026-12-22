@@ -1,13 +1,14 @@
 # 模型请求并发限制
 
-这个插件在 `llm/stream` 拦截点按 DSH provider 路由 ID 限制同时进行的模型请求。达到上限后，新请求进入该 provider 的等待队列；不同 provider 的队列互不影响。
+这个插件在 `llm/stream` 拦截点按 DSH provider 路由 ID 限制模型请求的并发数和每分钟请求数（RPM）。达到上限后，新请求进入该 provider 的等待队列；不同 provider 的队列互不影响。
 
 ## 配置
 
 在 DSH 打开「插件」→「已安装」→「模型请求并发限制」，再打开 `llm-concurrency-limit` 这一行标题旁的「配置」控件（读作「配置 模型请求并发限制」），即可编辑：
 
 - **默认并发上限**：适用于没有单独设置上限的 provider；留空表示不限制。
-- **按 provider 设置的上限**：键是 DSH 的 provider 路由 ID，也就是模型请求里的 `options.provider`。可以添加、修改或移除。配置页会从模型目录列出当前 provider 供选择。例如本机当前 desktop profile 的默认 provider 是 `deepseek-account`；也可在 `cordis.patch.yml` 的 `agent-default-model` 项中查看当前值。
+- **默认 RPM 上限**：每个 provider 在滚动 60 秒内允许启动的请求数，留空表示不限制。
+- **按 provider 设置的上限**：可以只填写并发数、只填写 RPM，或同时填写两项。留空的字段沿用对应默认值。键是 DSH 的 provider 路由 ID，也就是模型请求里的 `options.provider`。可以添加、修改或移除。配置页会从模型目录列出当前 provider 供选择。例如本机当前 desktop profile 的默认 provider 是 `deepseek-account`；也可在 `cordis.patch.yml` 的 `agent-default-model` 项中查看当前值。
 - **调度方式**：`fifo`（默认）或 `fair`，含义见下文。
 
 配置页的 provider 列表来自模型目录，会随模型路由变化自动刷新；读取失败时会显示错误和重试入口。若配置在另一个页面或窗口被修改，当前草稿会被刷新并提示重新编辑。保存时也会检测配置版本冲突。
@@ -21,10 +22,13 @@
     defaultLimit: 2
     limits:
       deepseek-account: 1
+    defaultRpm: 60
+    rpmLimits:
+      deepseek-account: 20
     scheduling: fifo
 ```
 
-上限必须是正整数，`defaultLimit` 可以省略；把某项设为 `null` 等同于未设置。显式列出的 provider 使用 `limits` 中的值；其余 provider 使用 `defaultLimit`；既未列出、也没有 `defaultLimit` 的 provider 不限制。
+上限必须是正整数，可省略，`null` 等同于未设置。`limits` 覆盖 `defaultLimit`，`rpmLimits` 覆盖 `defaultRpm`。两项独立生效，没有配置的维度不限。上例中，`deepseek-account` 最多同时运行 1 个请求，每 60 秒最多启动 20 次，其他 provider 各自最多并发 2 个、每 60 秒启动 60 次。
 
 如果配置值非法，新值会被拒绝；原配置继续生效。若通过手写 YAML 写错并导致插件行加载失败，模型请求就不会经过本插件限制，请先根据插件行的诊断修正。
 
@@ -32,10 +36,12 @@
 
 - 同一 provider 的额度由当前 DSH 进程内的所有会话共享。所有经 `llm/stream` 的模型调用都计入，包括本进程内 spawn/fork 的子代理、标题生成和压缩摘要。走 ACP、Claude Code、Codex 或 DSH SDK 等进程外子代理的模型请求不在本进程的统计范围内。
 - 请求真正开始消费流时才申请名额；从 provider 调用开始一直占用到流结束、报错、取消或消费者关闭流。收到结束分片不会提前释放名额，必须等迭代结束。
+- 并发和 RPM 都允许时才启动请求。每次启动占用一次 RPM，满 60 秒后自动归还。允许在窗口内集中使用额度。请求启动后即使失败或取消也计次，重试另计。等待中的请求不占用任何额度。
+- 调高或调低 RPM 时保留窗口内的启动记录，关闭 RPM 会清空记录。重新开启时从零计数。
 - 排队中的请求沿用调用方的 `AbortSignal`：被取消时从队列移除，不占名额。没有队列超时。
 - 排队期间没有单独的界面提示，会话保持运行；可以在会话中停止当前操作来取消排队请求。
 - 本插件不重试模型请求。DSH 已有的 `dsh-llm-retry` 插件仍在同一轮次的 `agent/request-error` 边界处理重试，且只处理 agent 轮次内、提供方 `retryPolicy` 允许的错误。每次重试都和其他新请求一样重新排队；退避期间不占名额。
-- 这里只限制并发数，不限制 RPM、TPM 或每日额度；也不能跨多个 DSH 进程共享计数。
+- 这里不限制 TPM 或每日额度；也不能跨多个 DSH 进程共享计数。
 - 禁用或升级重载插件时，正在运行的请求会正常结束；仍在排队的请求会被立即放行，不再继续等待旧限额。之后重新启用时由新实例管理，新旧实例的额度不共享。在配置页里修改 `volatile` 配置字段不会重载插件。
 
 ### 调度方式
@@ -50,8 +56,8 @@
 在 DSH 中输入 `/llm-concurrency` 命令，可以直接查看当前调度方式、默认上限和各 provider 的占用与排队情况；该命令不会发起模型请求。例如：
 
 ```text
-LLM concurrency: scheduling=fifo, defaultLimit=2
-deepseek-account: limit=2, active=1, queued=2, oldestWait=142ms
+LLM concurrency: scheduling=fifo, defaultLimit=2, defaultRpm=60
+deepseek-account: limit=1, active=1, queued=2, oldestWait=142ms, rpm=12/20
 ```
 
 在 DSH Host 启用 debug 日志时，插件会在入队、获得名额、释放和取消时记录 provider、`active`、`queued` 和等待时间；不会记录 prompt、响应内容或工具参数。
@@ -63,11 +69,12 @@ ctx.get('llmConcurrencyLimit').snapshot()
 // {
 //   scheduling: 'fifo',
 //   defaultLimit: 2,
-//   providers: [{ provider, limit, active, queued, oldestWaitMs }],
+//   defaultRpm: 60,
+//   providers: [{ provider, limit, rpmLimit, rpmUsed, active, queued, oldestWaitMs }],
 // }
 ```
 
-`limit` 或 `defaultLimit` 为 `null` 表示不限制。配置页面目前只编辑配置，不显示实时快照；实时状态可以查看 `/llm-concurrency` 或调用快照服务。
+`rpm=12/20` 表示最近 60 秒已启动 12 次，上限为 20 次。快照中的上限为 `null` 表示不限制，未开启 RPM 时 `rpmUsed` 为 0。配置页面目前只编辑配置，不显示实时快照；实时状态可以查看 `/llm-concurrency` 或调用快照服务。
 
 ## 开发
 

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "LLM concurrency limits",
-    "description": "Queues model requests when a DSH provider reaches its concurrent-request limit. Limits apply per provider ID across this DSH process and include every model call made through llm/stream. In Plugins → Installed, open the configuration for the LLM concurrency limits row to set limits, defaultLimit, and scheduling; providers without a limit stay unlimited. Use /llm-concurrency to view live queue status. Requests retried by the existing llm-retry plugin rejoin the queue."
+    "description": "Queues model requests when a DSH provider reaches its concurrency or requests per minute (RPM) limit. Limits apply per provider ID across this DSH process and include every model call made through llm/stream. In Plugins → Installed, open the configuration for the LLM concurrency limits row to set defaults, provider limits, and scheduling; providers without a limit stay unlimited. Use /llm-concurrency to view live queue status. Requests retried by the existing llm-retry plugin rejoin the queue."
   }
 }
