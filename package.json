@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-llm-concurrency-limit",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "description": "按 DSH provider 路由 ID 限制模型请求并发数和每分钟请求数（RPM），并将超限请求排队。",
   "type": "module",

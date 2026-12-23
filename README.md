@@ -53,7 +53,7 @@
 
 ## 观测
 
-在 DSH 中输入 `/llm-concurrency` 命令，可以直接查看当前调度方式、默认上限和各 provider 的占用与排队情况；该命令不会发起模型请求。例如：
+在 DSH 中输入 `/llm-concurrency` 命令，可以直接查看当前调度方式、默认上限和各 provider 的占用与排队情况；该命令不会发起模型请求。桌面版会在当前会话的输入框上方显示结果。例如：
 
 ```text
 LLM concurrency: scheduling=fifo, defaultLimit=2, defaultRpm=60

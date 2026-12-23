@@ -437,6 +437,13 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale', 'configForms', 'remote', 'remote.llm'],
       apply(ctx) {
+        ctx.on('command/executed', (sessionId, name, result) => {
+          if (name !== 'llm-concurrency' || !result.text) return
+          const scope = ctx.get('sessions')?.scope(sessionId)
+          const conversation = scope?.get('conversation')
+          conversation?.input.for(scope).notify(result.kind === 'error' ? 'error' : 'info', result.text)
+        })
+
         const loadProviders = async () => {
           const result = await ctx.remote.llm.listProviders()
           if (!result.ok) throw new Error(result.error?.message ?? 'failed to load providers')

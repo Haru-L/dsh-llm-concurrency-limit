@@ -358,9 +358,14 @@ test('真实命令服务可以找到 /llm-concurrency 并输出当前快照', as
   const adapter = new SlowAdapter(5)
   const env = await setupAgent(t, { defaultLimit: 2, limits: { fake: 1 } }, adapter)
   const handle = await env.createAgent()
-  const command = env.ctx.commands.find(handle.agent, 'llm-concurrency')
-  assert.ok(command, '命令服务应能发现 /llm-concurrency')
-  const result = command.handler({})
+  const { commandId, result } = await env.ctx.commands.execute(
+    handle.agent, '/llm-concurrency', [], AbortSignal.timeout(3000),
+  )
+  const events = (await handle.agent.session.readEvents())
+    .filter(event => event.data?.commandId === commandId)
+  assert.deepEqual(events.map(event => event.type), ['command/run', 'command/done'])
+  assert.equal(events[1].data.text, result.text)
+  assert.equal(adapter.seen.length, 0)
   assert.equal(result.kind, 'success')
   assert.match(result.text, /scheduling=fifo, defaultLimit=2/)
   assert.match(result.text, /fake: limit=1, active=0, queued=0, oldestWait=-/)

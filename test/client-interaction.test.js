@@ -36,6 +36,7 @@ function loadPage() {
   const dictionaries = new Map()
   let registration
   const ctx = {
+    on() {},
     effect(create) {
       const cleanup = create()
       return typeof cleanup === 'function' ? cleanup : () => {}

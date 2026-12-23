@@ -19,6 +19,8 @@ const clientPlugin = moduleEntry.factory(name => {
 })
 
 function setupClient() {
+  const listeners = new Map()
+  const notices = []
   const dictionaries = new Map()
   const providerDirectory = [
     { id: 'deepseek-account', name: 'DeepSeek Account' },
@@ -26,7 +28,25 @@ function setupClient() {
   ]
   let registration
   const subscribedEvents = []
+  const input = { notify: (...args) => notices.push(args) }
+  const conversation = {
+    input: {
+      for(owner) {
+        assert.equal(owner, scope)
+        return input
+      },
+    },
+  }
+  const scope = { get: name => name === 'conversation' ? conversation : undefined }
   const ctx = {
+    on(event, listener) {
+      listeners.set(event, listener)
+      return () => listeners.delete(event)
+    },
+    get(name) {
+      assert.equal(name, 'sessions')
+      return { scope: id => id === 'active' ? scope : undefined }
+    },
     effect(create) {
       const cleanup = create()
       return typeof cleanup === 'function' ? cleanup : () => {}
@@ -66,7 +86,7 @@ function setupClient() {
     },
   }
   clientPlugin.apply(ctx)
-  return { dictionaries, registration, providerDirectory, subscribedEvents }
+  return { dictionaries, registration, providerDirectory, subscribedEvents, listeners, notices }
 }
 
 function readyForm(value) {
@@ -148,4 +168,15 @@ test('summary 与等待配置的状态有独立文案', () => {
 
   const missing = renderPage(registration.component, { view: 'page', t })
   assert.match(missing, /No configuration form is available/)
+})
+
+test('命令完成后仅在发起会话显示快照或错误', () => {
+  const { listeners, notices } = setupClient()
+  const executed = listeners.get('command/executed')
+  const result = { kind: 'success', text: 'LLM concurrency\nfake: active=1, queued=2' }
+  executed('active', 'other', result)
+  executed('closed', 'llm-concurrency', result)
+  executed('active', 'llm-concurrency', result)
+  executed('active', 'llm-concurrency', { kind: 'error', text: 'failed' })
+  assert.deepEqual(notices, [['info', result.text], ['error', 'failed']])
 })
