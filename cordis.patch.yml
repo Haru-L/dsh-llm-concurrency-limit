@@ -1,4 +1,5 @@
-# 初始配置不设置上限；按需在插件配置中设置并发和 RPM 上限。
+# 默认不限流。可在插件配置中设置并发、RPM 和 TPM 上限。
+# Unlimited by default. Set concurrency, RPM and TPM limits in plugin settings.
 - insert:
     - id: llm-concurrency-limit
       name: '@local/dsh-llm-concurrency-limit'

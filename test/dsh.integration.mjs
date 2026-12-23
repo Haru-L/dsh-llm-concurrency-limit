@@ -367,8 +367,8 @@ test('真实命令服务可以找到 /llm-concurrency 并输出当前快照', as
   assert.equal(events[1].data.text, result.text)
   assert.equal(adapter.seen.length, 0)
   assert.equal(result.kind, 'success')
-  assert.match(result.text, /scheduling=fifo, defaultLimit=2/)
-  assert.match(result.text, /fake: limit=1, active=0, queued=0, oldestWait=-/)
+  assert.match(result.text, /scheduling=fifo, defaultLimit=2|调度=fifo，默认并发上限=2/)
+  assert.match(result.text, /fake: limit=1, active=0, queued=0, oldestWait=-|fake　并发上限=1，运行中=0，排队中=0，最长等待=-/)
 })
 
 test('真实 Agent 失败后由 dsh-llm-retry 同轮重试，退避期间释放名额并重新排队', async t => {
@@ -460,4 +460,24 @@ test('真实 LlmRuntime 在上次请求结束后仍受 RPM 限制', async t => {
   assert.equal(adapter.seen.length, 1)
   controller.abort(new Error('取消等待'))
   await assert.rejects(second, /取消等待/)
+})
+
+test('真实 LlmRuntime 透传 usage，TPM 结算后阻止下一次调用', async t => {
+  class UsageAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'usage', usage: { inputTokens: 1000, outputTokens: 100 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  const { ctx, llm } = await setup(t, { tpmLimits: { fake: 5000 } }, new UsageAdapter())
+  const chunks = await collect(llm.stream(request()))
+  assert.equal(chunks[0].usage.inputTokens, 1000)
+  const status = () => ctx.get('llmConcurrencyLimit').snapshot().providers[0]
+  assert.equal(status().tpmUsed, 1100)
+  const controller = new AbortController()
+  const waiting = collect(llm.stream(request('fake', controller.signal)))
+  await waitFor(() => status().queued === 1, 'TPM 队列')
+  controller.abort(new Error('取消等待'))
+  await assert.rejects(waiting, /取消等待/)
+  assert.equal(status().tpmUsed, 1100)
 })

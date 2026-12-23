@@ -12,7 +12,7 @@ window.__ModuleLoader__.load({
 
     const messages = {
       zh: {
-        summary: '按 provider 路由 ID 设置模型请求的并发和 RPM 上限。',
+        summary: '按 provider 路由 ID 设置模型请求的并发、RPM 和 TPM 上限。',
         loading: '正在读取配置…',
         unavailable: '当前没有可用的配置表单。请刷新插件页后重试。',
         readonly: '当前配置为只读。',
@@ -20,7 +20,10 @@ window.__ModuleLoader__.load({
         defaultRpmLabel: '默认 RPM 上限',
         rpmHint: '每个 provider 在滚动 60 秒内可启动的请求数。留空表示不限制。',
         invalidRpm: 'RPM 上限必须是正整数。',
-        missingLimit: '请至少填写并发数或 RPM。',
+        defaultTpmLabel: '默认 TPM 上限',
+        tpmHint: '每个 provider 在滚动 60 秒内的 token 预算，含输入、缓存和输出。留空表示不限制。请求启动前会预估用量，建议预留 10% 安全余量。例如服务端上限为 2,000,000 TPM 时，填写 1800000。插件不会额外扣减。',
+        invalidTpm: 'TPM 上限必须是正整数。',
+        missingLimit: '请至少填写并发数、RPM 或 TPM。',
         defaultHint: '适用于没有单独设置上限的 provider。留空表示不限制。',
         schedulingLabel: '调度方式',
         schedulingHint: 'FIFO 按到达顺序。公平模式优先交互请求，并在会话之间轮转；重试没有额外优先级。',
@@ -29,7 +32,7 @@ window.__ModuleLoader__.load({
         providersAvailable: '模型目录中的 provider：',
         providerListSeparator: '、',
         providersLoading: '正在读取模型目录中的 provider…',
-        providersLoadFailed: '无法读取 model catalog 中的 provider 列表。可以手动输入 ID，或稍后重试。',
+        providersLoadFailed: '无法读取模型目录 中的 provider 列表。可以手动输入 ID，或稍后重试。',
         retry: '重试',
         limitsLabel: '按 provider 设置的上限',
         limitsHint: '使用 DSH 的 provider 路由 ID，例如 deepseek-account。留空的上限沿用对应默认值。',
@@ -52,7 +55,7 @@ window.__ModuleLoader__.load({
         scopeHint: '上限作用于当前 DSH 进程；所有经 llm/stream 的模型调用都计入。修改后会立即生效。可用 /llm-concurrency 查看实时状态。',
       },
       en: {
-        summary: 'Set a per-provider concurrency limit and requests per minute (RPM).',
+        summary: 'Set a per-provider concurrency limit, RPM and TPM.',
         loading: 'Loading configuration…',
         unavailable: 'No configuration form is available. Refresh the Plugins page and try again.',
         readonly: 'This configuration is read-only.',
@@ -60,7 +63,10 @@ window.__ModuleLoader__.load({
         defaultRpmLabel: 'Default RPM limit',
         rpmHint: 'Requests each provider can start in a rolling 60-second window. Leave empty for unlimited.',
         invalidRpm: 'RPM must be a positive integer.',
-        missingLimit: 'Enter a concurrency limit or RPM.',
+        defaultTpmLabel: 'Default TPM limit',
+        tpmHint: 'Tokens per provider in a rolling 60-second window, including input, cache and output. Leave empty for unlimited. Usage is estimated before each request. Allow a 10% safety margin. For a 2,000,000 TPM limit, enter 1800000. No further margin is deducted.',
+        invalidTpm: 'TPM must be a positive integer.',
+        missingLimit: 'Enter a concurrency limit, RPM or TPM.',
         defaultHint: 'Applies to providers without an explicit limit. Leave empty for unlimited.',
         schedulingLabel: 'Scheduling',
         schedulingHint: 'FIFO follows arrival order. Fair prioritizes interactive requests and rotates between sessions; retries get no extra priority.',
@@ -103,7 +109,7 @@ window.__ModuleLoader__.load({
       .llmcl-input:disabled { opacity: 0.55; }
       .llmcl-number { max-width: 180px; font-variant-numeric: tabular-nums; }
       .llmcl-limits { display: flex; flex-direction: column; gap: 8px; }
-      .llmcl-row { display: grid; grid-template-columns: minmax(0, 1fr) repeat(2, minmax(0, 120px)) auto; gap: 8px; align-items: end; }
+      .llmcl-row { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, minmax(0, 108px)) auto; gap: 8px; align-items: end; }
       .llmcl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
       .llmcl-button { border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); padding: 6px 10px; font: inherit; cursor: pointer; }
       .llmcl-primary { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); font-weight: 500; }
@@ -111,23 +117,26 @@ window.__ModuleLoader__.load({
       .llmcl-status { min-height: 1.5em; font-size: 12px; color: var(--dsw-alias-label-secondary); }
       .llmcl-error { color: var(--dsw-alias-state-error-primary); }
       .llmcl-success { color: var(--dsw-alias-state-success-primary); }
-      @media (max-width: 520px) { .llmcl-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } .llmcl-row > :first-child, .llmcl-row > :last-child { grid-column: 1 / -1; } }
+      @media (max-width: 680px) { .llmcl-row { grid-template-columns: repeat(3, minmax(0, 1fr)); } .llmcl-row > :first-child, .llmcl-row > :last-child { grid-column: 1 / -1; } }
     `
 
     function toDraft(value) {
       const source = value !== null && typeof value === 'object' ? value : {}
       const limits = source.limits !== null && typeof source.limits === 'object' ? source.limits : {}
       const rpmLimits = source.rpmLimits ?? {}
-      const providers = new Set([...Object.keys(limits), ...Object.keys(rpmLimits)])
+      const tpmLimits = source.tpmLimits ?? {}
+      const providers = new Set([...Object.keys(limits), ...Object.keys(rpmLimits), ...Object.keys(tpmLimits)])
       return {
         defaultRpm: String(source.defaultRpm ?? ''),
+        defaultTpm: String(source.defaultTpm ?? ''),
         defaultLimit: source.defaultLimit == null ? '' : String(source.defaultLimit),
         scheduling: source.scheduling === 'fair' ? 'fair' : 'fifo',
         rows: [...providers].map(provider => ({
           provider,
           limit: Object.hasOwn(limits, provider) ? String(limits[provider] ?? '') : '',
           rpm: Object.hasOwn(rpmLimits, provider) ? String(rpmLimits[provider] ?? '') : '',
-        })).filter(row => row.limit || row.rpm),
+          tpm: Object.hasOwn(tpmLimits, provider) ? String(tpmLimits[provider] ?? '') : '',
+        })).filter(row => row.limit || row.rpm || row.tpm),
       }
     }
 
@@ -143,17 +152,20 @@ window.__ModuleLoader__.load({
       if (defaultLimit === null) return { error: { key: 'invalidLimit', area: 'defaultLimit' } }
 
       const defaultRpm = draft.defaultRpm.trim() ? parsePositive(draft.defaultRpm) : undefined
+      const defaultTpm = draft.defaultTpm.trim() ? parsePositive(draft.defaultTpm) : undefined
       if (defaultRpm === null) return { error: { key: 'invalidRpm', area: 'defaultRpm' } }
+      if (defaultTpm === null) return { error: { key: 'invalidTpm', area: 'defaultTpm' } }
 
       const entries = []
       const rpmEntries = []
+      const tpmEntries = []
       const providers = new Set()
       for (let index = 0; index < draft.rows.length; index += 1) {
         const row = draft.rows[index]
         const provider = row.provider.trim()
         if (provider === '') return { error: { key: 'providerRequired', area: 'provider', index } }
         if (providers.has(provider)) return { error: { key: 'duplicateProvider', area: 'provider', index } }
-        if (!row.limit.trim() && !row.rpm.trim()) return { error: { key: 'missingLimit', area: 'limit', index } }
+        if (!row.limit.trim() && !row.rpm.trim() && !row.tpm.trim()) return { error: { key: 'missingLimit', area: 'limit', index } }
         if (row.limit.trim()) {
           const value = parsePositive(row.limit)
           if (value === null) return { error: { key: 'invalidLimit', area: 'limit', index } }
@@ -164,6 +176,11 @@ window.__ModuleLoader__.load({
           if (rpm === null) return { error: { key: 'invalidRpm', area: 'rpm', index } }
           rpmEntries.push([provider, rpm])
         }
+        if (row.tpm.trim()) {
+          const tpm = parsePositive(row.tpm)
+          if (tpm === null) return { error: { key: 'invalidTpm', area: 'tpm', index } }
+          tpmEntries.push([provider, tpm])
+        }
         providers.add(provider)
       }
       const scheduling = draft.scheduling === 'fair' ? 'fair' : 'fifo'
@@ -172,7 +189,9 @@ window.__ModuleLoader__.load({
         defaultLimit,
         limits: Object.fromEntries(entries),
         defaultRpm,
+        defaultTpm,
         rpmLimits: Object.fromEntries(rpmEntries),
+        tpmLimits: Object.fromEntries(tpmEntries),
         scheduling,
       }
     }
@@ -274,7 +293,11 @@ window.__ModuleLoader__.load({
             checked.defaultRpm === undefined
               ? { op: 'unset', path: ['defaultRpm'] }
               : { op: 'set', path: ['defaultRpm'], value: checked.defaultRpm },
+            checked.defaultTpm === undefined
+              ? { op: 'unset', path: ['defaultTpm'] }
+              : { op: 'set', path: ['defaultTpm'], value: checked.defaultTpm },
             { op: 'set', path: ['rpmLimits'], value: checked.rpmLimits },
+            { op: 'set', path: ['tpmLimits'], value: checked.tpmLimits },
             { op: 'set', path: ['scheduling'], value: checked.scheduling },
           ]
           const accepted = await form.mutate(operations, form.state.revision)
@@ -306,12 +329,15 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'llmcl-page', 'aria-busy': saving ? 'true' : undefined },
         h('style', null, styles),
         readOnly ? h('p', { className: 'llmcl-hint', role: 'status' }, t('readonly')) : null,
-        ...['defaultLimit', 'defaultRpm'].map(field => {
-          const rpm = field === 'defaultRpm'
+        ...[
+          ['defaultLimit', 'defaultLabel', 'defaultHint'],
+          ['defaultRpm', 'defaultRpmLabel', 'rpmHint'],
+          ['defaultTpm', 'defaultTpmLabel', 'tpmHint'],
+        ].map(([field, label, hint]) => {
           const id = `${prefix}-${field}`
           const invalid = error?.area === field
           return h('div', { key: field, className: 'llmcl-field' },
-            h('label', { htmlFor: id, className: 'llmcl-label' }, t(rpm ? 'defaultRpmLabel' : 'defaultLabel')),
+            h('label', { htmlFor: id, className: 'llmcl-label' }, t(label)),
             h('input', {
               id, className: 'llmcl-input llmcl-number', type: 'number',
               min: 1, step: 1, inputMode: 'numeric', placeholder: t('unlimited'),
@@ -320,7 +346,7 @@ window.__ModuleLoader__.load({
               'aria-describedby': invalid ? `${id}-hint ${id}-error` : `${id}-hint`,
               onChange: event => edit({ ...draft, [field]: event.target.value }),
             }),
-            h('p', { id: `${id}-hint`, className: 'llmcl-hint' }, t(rpm ? 'rpmHint' : 'defaultHint')),
+            h('p', { id: `${id}-hint`, className: 'llmcl-hint' }, t(hint)),
             invalid ? h('p', { id: `${id}-error`, className: 'llmcl-hint llmcl-error' }, t(error.key)) : null,
           )
         }),
@@ -384,8 +410,8 @@ window.__ModuleLoader__.load({
                     ? null
                     : h('p', { id: providerErrorId, className: 'llmcl-hint llmcl-error' }, t(providerError.key)),
                 ),
-                ...['limit', 'rpm'].map(field => {
-                  const label = field === 'rpm' ? 'RPM' : t('limitLabel')
+                ...['limit', 'rpm', 'tpm'].map(field => {
+                  const label = field === 'limit' ? t('limitLabel') : field.toUpperCase()
                   const limitError = rowError?.area === field ? rowError : null
                   const limitErrorId = `${prefix}-row-${index}-${field}-error`
                   return h('label', { key: field, className: 'llmcl-field' },
@@ -416,7 +442,7 @@ window.__ModuleLoader__.load({
           h('div', null,
             h('button', {
               type: 'button', className: 'llmcl-button', disabled,
-              onClick: () => edit({ ...draft, rows: [...draft.rows, { provider: '', limit: '', rpm: '' }] }),
+              onClick: () => edit({ ...draft, rows: [...draft.rows, { provider: '', limit: '', rpm: '', tpm: '' }] }),
             }, t('addProvider')),
           ),
         ),

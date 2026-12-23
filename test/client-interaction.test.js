@@ -89,6 +89,7 @@ test('配置页可编辑默认上限、provider 上限与调度方式并提交�
         defaultLimit: 2,
         limits: { 'deepseek-account': 1 },
         rpmLimits: { 'deepseek-account': 4, other: 5 },
+        tpmLimits: { third: 100000 },
         scheduling: 'fifo',
       },
       base: undefined,
@@ -117,6 +118,14 @@ test('配置页可编辑默认上限、provider 上限与调度方式并提交�
   const limitInput = container.querySelector('input[aria-label^="并发数"]')
   assert.ok(limitInput)
   assert.equal(limitInput.value, '1')
+
+  assert.match(container.textContent, /建议预留 10% 安全余量.*1800000/)
+  const tpmInput = container.querySelector('[aria-label="TPM #3"]')
+  assert.equal(tpmInput.value, '100000')
+  await act(async () => changeInput(tpmInput, '0'))
+  assert.match(container.textContent, /TPM 上限必须是正整数/)
+  await act(async () => changeInput(tpmInput, '90000'))
+  await act(async () => changeInput(container.querySelector('input[id$="-defaultTpm"]'), '1800000'))
 
   const rpmInput = container.querySelector('[aria-label="RPM #1"]')
   assert.equal(rpmInput.value, '4')
@@ -154,7 +163,9 @@ test('配置页可编辑默认上限、provider 上限与调度方式并提交�
     { op: 'set', path: ['defaultLimit'], value: 3 },
     { op: 'set', path: ['limits'], value: { 'deepseek-account': 2 } },
     { op: 'set', path: ['defaultRpm'], value: 30 },
+    { op: 'set', path: ['defaultTpm'], value: 1800000 },
     { op: 'set', path: ['rpmLimits'], value: { other: 5 } },
+    { op: 'set', path: ['tpmLimits'], value: { third: 90000 } },
     { op: 'set', path: ['scheduling'], value: 'fair' },
   ]])
   assert.match(container.textContent, /已保存/)
@@ -350,7 +361,7 @@ test('provider 目录读取失败时显示错误并支持重新读取', async ()
   })
 
   assert.equal(attempts, 1)
-  assert.match(container.textContent, /无法读取 model catalog/)
+  assert.match(container.textContent, /无法读取模型目录/)
   const retry = [...container.querySelectorAll('button')].find(button => button.textContent === '重试')
   assert.ok(retry)
 

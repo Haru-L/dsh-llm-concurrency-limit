@@ -34,7 +34,7 @@ async function until(predicate, label = '条件') {
   assert.fail(`等待超时：${label}`)
 }
 
-function setup(config = {}) {
+function setup(config = {}, locale = { preference: 'en' }) {
   let listener
   let volatileListener
   let service
@@ -42,6 +42,10 @@ function setup(config = {}) {
   const logs = []
   const commands = []
   const ctx = {
+    get(name) {
+      assert.equal(name, 'settings')
+      return { describe: () => [{ ns: 'locale', value: locale }] }
+    },
     on(event, candidate) {
       if (event === 'llm/stream') listener = candidate
       else if (event === 'loader/volatile-update') volatileListener = candidate
@@ -360,7 +364,8 @@ test('只读快照和 debug 日志反映当前占用、排队数与限额', asyn
     scheduling: 'fifo',
     defaultLimit: null,
     defaultRpm: null,
-    providers: [{ provider: 'alpha', limit: 1, rpmLimit: null, rpmUsed: 0, active: 0, queued: 0, oldestWaitMs: null }],
+    defaultTpm: null,
+    providers: [{ provider: 'alpha', limit: 1, rpmLimit: null, rpmUsed: 0, tpmLimit: null, tpmUsed: 0, tpmReserved: 0, active: 0, queued: 0, oldestWaitMs: null }],
   })
 
   const first = collect(harness.stream(
@@ -394,7 +399,7 @@ test('只读快照和 debug 日志反映当前占用、排队数与限额', asyn
   gates.a3.resolve()
   await third
   assert.deepEqual(harness.snapshot().providers[0], {
-    provider: 'alpha', limit: 1, rpmLimit: null, rpmUsed: 0, active: 0, queued: 0, oldestWaitMs: null,
+    provider: 'alpha', limit: 1, rpmLimit: null, rpmUsed: 0, tpmLimit: null, tpmUsed: 0, tpmReserved: 0, active: 0, queued: 0, oldestWaitMs: null,
   })
 
   assert.ok(harness.logs.some(line => line.includes('queued provider=alpha')))
@@ -560,6 +565,8 @@ test('配置非法时插件在注册监听前失败', () => {
     { limits: [] },
     { limits: { ' ': 1 } },
     { defaultLimit: -1 },
+    { defaultTpm: -1 },
+    { tpmLimits: { alpha: 1.5 } },
     { defaultRpm: 0 },
     { rpmLimits: { alpha: 1.5 } },
     { rpmLimits: { ' ': 1 } },
@@ -568,7 +575,7 @@ test('配置非法时插件在注册监听前失败', () => {
     { unknown: true },
   ]
   for (const config of invalid) {
-    assert.throws(() => setup(config), /正整数|必须|不能为空|未知配置字段/)
+    assert.throws(() => setup(config, { preference: 'zh-CN' }), /正整数|必须|不能为空|未知配置字段/)
   }
 })
 
@@ -653,4 +660,89 @@ test('同时到达的请求预留 RPM，失败计次，热更新和卸载唤醒�
   assert.equal(harness.snapshot().providers[0].queued, 1)
   harness.dispose()
   await waiting
+})
+
+test('TPM 同步预留，长流结束后按最后一份 usage 结算，超额满 60 秒后恢复', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const harness = setup({ defaultTpm: 5000, tpmLimits: { b: 8000 } })
+  const status = () => harness.snapshot().providers[0]
+  const end = deferred()
+  const first = collect(harness.stream({ provider: 'a' }, async function* () {
+    yield { type: 'usage', usage: { totalTokens: 100 } }
+    await end.promise
+    yield { type: 'usage', usage: { inputTokens: 2000, outputTokens: 1000, reasoningTokens: 500, cacheReadTokens: 2000, cacheWriteTokens: 100 } }
+  }))
+  const second = collect(harness.stream({ provider: 'a' }, () => [{ type: 'usage', usage: { totalTokens: 42 } }]))
+  await collect(harness.stream({ provider: 'b', maxTokens: 10 }, () => []))
+  assert.equal(harness.snapshot().providers[1].tpmLimit, 8000)
+  assert.equal(status().queued, 1)
+  assert.equal(status().tpmReserved, 4097)
+  t.mock.timers.tick(70_000)
+  assert.equal(status().tpmReserved, 4097)
+  end.resolve()
+  await first
+  assert.match(harness.commands[0].handler().text, /tpm=5100\/5000, used=5100, reserved=0, available=0/)
+  t.mock.timers.tick(59_999)
+  assert.equal(status().queued, 1)
+  t.mock.timers.tick(1)
+  await second
+  assert.equal(status().tpmUsed, 42)
+})
+
+test('TPM 校正立即唤醒队列，失败无 usage 时保留预估，取消队首后重试下一项', async () => {
+  const harness = setup({ defaultTpm: 5000 })
+  const status = () => harness.snapshot().providers[0]
+  const first = collect(harness.stream({ provider: 'a' }, () => [{ type: 'usage', usage: { totalTokens: 100 } }]))
+  const failed = collect(harness.stream({ provider: 'a' }, () => { throw new Error('offline') }))
+  assert.equal(status().queued, 1)
+  await Promise.all([first, assert.rejects(failed, /offline/)])
+  assert.equal(status().tpmUsed, 4197)
+  const controller = new AbortController()
+  const big = collect(harness.stream({ provider: 'a', signal: controller.signal }, () => []))
+  const small = collect(harness.stream({ provider: 'a', maxTokens: 10 }, () => []))
+  assert.equal(status().queued, 2)
+  controller.abort()
+  await assert.rejects(big, /abort/i)
+  await small
+  assert.equal(status().tpmUsed, 4208)
+})
+
+test('TPM 拒绝超大请求，不阻塞后续请求，热更新保留用量，关闭清零', async () => {
+  const defaultTpm = volatileCell(5000)
+  const harness = setup({ defaultTpm, defaultLimit: 1, defaultRpm: 2 })
+  const run = options => collect(harness.stream({ provider: 'a', ...options }, () => []))
+  const status = () => harness.snapshot().providers[0]
+  await assert.rejects(run({ system: '中'.repeat(1000) }), /exceed TPM/)
+  const controller = new AbortController()
+  const cancelled = run({ signal: controller.signal })
+  controller.abort()
+  await assert.rejects(cancelled, /abort/i)
+  assert.equal(status().tpmReserved, 0)
+  assert.equal(status().tpmUsed, 0)
+  await run()
+  const waiting = run()
+  assert.equal(status().queued, 1)
+  defaultTpm.set(9000)
+  harness.emitConfigChange()
+  await waiting
+  assert.equal(status().tpmUsed, 8194)
+  assert.equal(status().rpmUsed, 2)
+  defaultTpm.set(undefined)
+  harness.emitConfigChange()
+  assert.equal(status().tpmUsed, 0)
+})
+
+test('命令和错误跟随 DSH 语言偏好，未知语言回退英文', async () => {
+  const locale = { preference: 'zh-Hans' }
+  const harness = setup({ defaultTpm: 10 }, locale)
+  const command = harness.commands[0]
+  assert.match(command.description, /排队状态/)
+  assert.match(command.handler().text, /默认 TPM=10.*\n当前进程/)
+  const run = () => collect(harness.stream({ provider: 'a' }, () => []))
+  await assert.rejects(run(), /超过 TPM 上限 10/)
+  assert.match(command.handler().text, /已结算=0，已预留=0，可用=10/)
+  locale.preference = 'fr'
+  assert.match(command.handler().text, /defaultTpm=10/)
+  await assert.rejects(run(), /exceed TPM limit 10/)
+  assert.throws(() => setup({ defaultLimit: 0 }), /positive integer/)
 })

@@ -180,3 +180,22 @@ test('命令完成后仅在发起会话显示快照或错误', () => {
   executed('active', 'llm-concurrency', { kind: 'error', text: 'failed' })
   assert.deepEqual(notices, [['info', result.text], ['error', 'failed']])
 })
+
+test('中英文宿主模板参数一致，英文配置页显示 TPM 安全余量', async () => {
+  const { default: en } = await import('../locale/en.json', { with: { type: 'json' } })
+  const { default: zh } = await import('../locale/zh.json', { with: { type: 'json' } })
+  const placeholders = text => (text.match(/\{\w+\}/g) ?? []).sort()
+  assert.deepEqual(Object.keys(en.host).sort(), Object.keys(zh.host).sort())
+  for (const key of Object.keys(en.host)) {
+    assert.deepEqual(placeholders(en.host[key]), placeholders(zh.host[key]), key)
+  }
+  const { registration, dictionaries } = setupClient()
+  const html = renderPage(registration.component, {
+    view: 'page',
+    t: key => dictionaries.get('llmConcurrencyLimit').en[key],
+    form: readyForm({ tpmLimits: { example: 1800000 } }),
+  })
+  assert.match(html, /Default TPM limit/)
+  assert.match(html, /10% safety margin.*1800000/)
+  assert.doesNotMatch(html, /\p{Script=Han}/u)
+})
