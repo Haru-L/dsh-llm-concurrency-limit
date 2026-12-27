@@ -6,10 +6,12 @@ Limit concurrent requests, requests per minute (RPM) and tokens per minute (TPM)
 
 ## Installation
 
-Download the plugin archive (`.tgz`) from [GitHub Releases](https://github.com/Haru-L/dsh-llm-concurrency-limit/releases). Run this command in the download directory.
+Supports DSH `^0.3.0-rc.4 || ^0.4.0-rc.1`, including stable 0.4.0.
+
+Download the plugin archive (`.tgz`) from [GitHub Releases](https://github.com/Haru-L/dsh-llm-concurrency-limit/releases). Replace `web` with your target profile in the command below. For Desktop, use the in-app plugin manager.
 
 ```sh
-dsh plugin add ./dsh-llm-concurrency-limit-1.2.0.tgz
+dsh plugin --profile web add ./dsh-llm-concurrency-limit-1.2.1.tgz
 ```
 
 All limits are off by default. The configuration page follows the DSH interface language. Commands and errors use the explicit DSH language preference or, if unset, the host system locale. Languages other than Chinese fall back to English.
@@ -105,7 +107,7 @@ The first command runs unit and configuration UI tests. Integration tests use re
 
 ## Releases
 
-Push a tag matching `v` plus the exact `package.json` version, for example `v1.2.0`. The [release workflow](.github/workflows/release.yml) runs unit tests, checks the tag and publishes three assets to GitHub Releases. It needs Contents write access. Run integration tests locally before tagging.
+Push a tag matching `v` plus the exact `package.json` version, for example `v1.2.1`. The [release workflow](.github/workflows/release.yml) runs unit tests, checks the tag and publishes three assets to GitHub Releases. It needs Contents write access. Run integration tests locally before tagging.
 
 - `dsh-llm-concurrency-limit-<version>.tgz` contains the installable plugin built with `pnpm pack`.
 - `dsh-llm-concurrency-limit-<version>-source.tar.gz` contains the tagged source from `git archive`.

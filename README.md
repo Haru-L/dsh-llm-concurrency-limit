@@ -6,10 +6,12 @@
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/Haru-L/dsh-llm-concurrency-limit/releases) 下载插件包 `.tgz`，在下载目录执行以下命令。
+支持 DSH `^0.3.0-rc.4 || ^0.4.0-rc.1`，包含 0.4.0 正式版。
+
+从 [GitHub Releases](https://github.com/Haru-L/dsh-llm-concurrency-limit/releases) 下载插件包 `.tgz`，以下命令以 `web` 为例，请将其替换为目标 profile 名。Desktop 用户请通过应用内的插件管理器安装。
 
 ```sh
-dsh plugin add ./dsh-llm-concurrency-limit-1.2.0.tgz
+dsh plugin --profile web add ./dsh-llm-concurrency-limit-1.2.1.tgz
 ```
 
 初次安装默认不限流。插件配置页跟随 DSH 界面语言。命令和错误提示优先使用 DSH 明确设置的语言，未设置时使用宿主系统语言，中文以外的语言回退到英文。
@@ -114,9 +116,9 @@ pnpm run test:integration  # 使用当前 DSH 的真实 Cordis / LlmRuntime
 
 ## 发布
 
-推送与 `package.json` 版本匹配的 tag（例如 `v1.2.0`）后，[发布工作流](.github/workflows/release.yml)会运行单元测试并创建或更新 GitHub Release，上传：
+推送与 `package.json` 版本匹配的 tag（例如 `v1.2.1`）后，[发布工作流](.github/workflows/release.yml)会运行单元测试并创建或更新 GitHub Release，上传：
 
-- `dsh-llm-concurrency-limit-<version>.tgz`：`pnpm pack` 生成的插件包，可用 `dsh plugin add ./dsh-llm-concurrency-limit-<version>.tgz` 安装。
+- `dsh-llm-concurrency-limit-<version>.tgz`：`pnpm pack` 生成的插件包，可用 `dsh plugin --profile web add ./dsh-llm-concurrency-limit-<version>.tgz` 安装。
 - `dsh-llm-concurrency-limit-<version>-source.tar.gz`：`git archive` 生成的源码包。
 - `SHA256SUMS`：上述两个文件的 SHA-256 校验值。
 
