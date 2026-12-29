@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-这个插件在 `llm/stream` 拦截点按 DSH provider 路由 ID 限制并发数、每分钟请求数（RPM）和每分钟 token 数（TPM）。额度不足时，新请求进入该 provider 的等待队列。不同 provider 的队列互不影响。
+这个插件在 `llm/stream` 拦截点按 DSH provider 路由 ID 限制并发数、每分钟请求数（RPM）和每分钟 token 数（TPM）。默认按 provider 排队，也可对指定 provider 按模型分别排队。不同 provider 的队列互不影响。
 
 ## 安装
 
@@ -11,7 +11,7 @@
 从 [GitHub Releases](https://github.com/Haru-L/dsh-llm-concurrency-limit/releases) 下载插件包 `.tgz`，以下命令以 `web` 为例，请将其替换为目标 profile 名。Desktop 用户请通过应用内的插件管理器安装。
 
 ```sh
-dsh plugin --profile web add ./dsh-llm-concurrency-limit-1.2.1.tgz
+dsh plugin --profile web add ./dsh-llm-concurrency-limit-1.3.0.tgz
 ```
 
 初次安装默认不限流。插件配置页跟随 DSH 界面语言。命令和错误提示优先使用 DSH 明确设置的语言，未设置时使用宿主系统语言，中文以外的语言回退到英文。
@@ -49,9 +49,22 @@ dsh plugin --profile web add ./dsh-llm-concurrency-limit-1.2.1.tgz
 
 如果配置值非法，新值会被拒绝；原配置继续生效。若通过手写 YAML 写错并导致插件行加载失败，模型请求就不会经过本插件限制，请先根据插件行的诊断修正。
 
+### 按模型独立限流
+
+默认情况下，同一 provider 的所有模型共享额度。如果服务端按模型分配额度，在对应 provider 行开启「按模型独立限流」，或在上例的 `config` 下增加以下字段。
+
+```yaml
+    perModel:
+      deepseek-account: true
+```
+
+开启后，每个模型分别获得完整的并发、RPM 和 TPM 额度，三个上限都可留空以继承默认值。上例中两个模型合计最多并发 2 个请求、每分钟启动 40 次、使用 3,600,000 TPM。**若服务端按账号共享额度，请保持关闭**（省略或设为 `false`）。
+
+模型按 `options.model` 区分，不合并别名。缺少模型 ID 的请求在该 provider 内共用一个未知模型队列。切换时保留排队顺序、在途请求、RPM 记录、TPM 预留和结算记录。合并后超限时，已有请求继续运行，新请求等待额度恢复。FIFO 和公平调度分别在各队列内生效。
+
 ## 行为
 
-- 同一 provider 的额度由当前 DSH 进程内的所有会话共享。所有经 `llm/stream` 的模型调用都计入，包括本进程内 spawn/fork 的子代理、标题生成和压缩摘要。走 ACP、Claude Code、Codex 或 DSH SDK 等进程外子代理的模型请求不在本进程的统计范围内。
+- 同一队列的额度由当前 DSH 进程内的所有会话共享。所有经 `llm/stream` 的模型调用都计入，包括本进程内 spawn/fork 的子代理、标题生成和压缩摘要。走 ACP、Claude Code、Codex 或 DSH SDK 等进程外子代理的模型请求不在本进程的统计范围内。
 - 请求真正开始消费流时才申请名额；从 provider 调用开始一直占用到流结束、报错、取消或消费者关闭流。收到结束分片不会提前释放名额，必须等迭代结束。
 - 并发、RPM 和 TPM 都允许时才启动请求。每次启动占用一次 RPM，满 60 秒后自动归还。允许在窗口内集中使用额度。请求启动后即使失败或取消也计次，重试另计。等待中的请求不占用任何额度。
 - 调高或调低 RPM 时保留窗口内的启动记录，关闭 RPM 会清空记录。重新开启时从零计数。
@@ -103,7 +116,7 @@ ctx.get('llmConcurrencyLimit').snapshot()
 
 `TPM` 显示已结算与在途预留之和及上限，可用额度为剩余预算。
 
-`RPM=12/20` 表示最近 60 秒已启动 12 次，上限为 20 次。快照中的上限为 `null` 表示不限制，未开启 RPM 时 `rpmUsed` 为 0。配置页面目前只编辑配置，不显示实时快照；实时状态可以查看 `/llm-concurrency` 或调用快照服务。
+`RPM=12/20` 表示最近 60 秒已启动 12 次，上限为 20 次。开启独立限流后，命令按模型列出用量。快照中该 provider 的 `perModel` 为 `true`，`models` 数组列出各模型的 `model`（未知为 `null`）、上限和计数。provider 层汇总用量，无额外总上限。共享模式沿用原快照结构。快照中的上限为 `null` 表示不限制，未开启 RPM 时 `rpmUsed` 为 0。配置页面目前只编辑配置，不显示实时快照；实时状态可以查看 `/llm-concurrency` 或调用快照服务。
 
 ## 开发
 
@@ -116,7 +129,7 @@ pnpm run test:integration  # 使用当前 DSH 的真实 Cordis / LlmRuntime
 
 ## 发布
 
-推送与 `package.json` 版本匹配的 tag（例如 `v1.2.1`）后，[发布工作流](.github/workflows/release.yml)会运行单元测试并创建或更新 GitHub Release，上传：
+推送与 `package.json` 版本匹配的 tag（例如 `v1.3.0`）后，[发布工作流](.github/workflows/release.yml)会运行单元测试并创建或更新 GitHub Release，上传：
 
 - `dsh-llm-concurrency-limit-<version>.tgz`：`pnpm pack` 生成的插件包，可用 `dsh plugin --profile web add ./dsh-llm-concurrency-limit-<version>.tgz` 安装。
 - `dsh-llm-concurrency-limit-<version>-source.tar.gz`：`git archive` 生成的源码包。

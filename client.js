@@ -23,7 +23,10 @@ window.__ModuleLoader__.load({
         defaultTpmLabel: '默认 TPM 上限',
         tpmHint: '每个 provider 在滚动 60 秒内的 token 预算，含输入、缓存和输出。留空表示不限制。请求启动前会预估用量，建议预留 10% 安全余量。例如服务端上限为 2,000,000 TPM 时，填写 1800000。插件不会额外扣减。',
         invalidTpm: 'TPM 上限必须是正整数。',
-        missingLimit: '请至少填写并发数、RPM 或 TPM。',
+        missingLimit: '请填写上限或开启按模型独立限流。',
+        perModel: '按模型独立限流',
+        separateHint: '每个模型分别享有完整的并发、RPM 和 TPM 额度。',
+        sharedHint: '所有模型共享并发、RPM 和 TPM 额度。',
         defaultHint: '适用于没有单独设置上限的 provider。留空表示不限制。',
         schedulingLabel: '调度方式',
         schedulingHint: 'FIFO 按到达顺序。公平模式优先交互请求，并在会话之间轮转；重试没有额外优先级。',
@@ -66,7 +69,10 @@ window.__ModuleLoader__.load({
         defaultTpmLabel: 'Default TPM limit',
         tpmHint: 'Tokens per provider in a rolling 60-second window, including input, cache and output. Leave empty for unlimited. Usage is estimated before each request. Allow a 10% safety margin. For a 2,000,000 TPM limit, enter 1800000. No further margin is deducted.',
         invalidTpm: 'TPM must be a positive integer.',
-        missingLimit: 'Enter a concurrency limit, RPM or TPM.',
+        missingLimit: 'Enter a limit or enable separate limits per model.',
+        perModel: 'Separate limits per model',
+        separateHint: 'Each model gets the full concurrency, RPM and TPM limits.',
+        sharedHint: 'All models share the concurrency, RPM and TPM limits.',
         defaultHint: 'Applies to providers without an explicit limit. Leave empty for unlimited.',
         schedulingLabel: 'Scheduling',
         schedulingHint: 'FIFO follows arrival order. Fair prioritizes interactive requests and rotates between sessions; retries get no extra priority.',
@@ -110,6 +116,7 @@ window.__ModuleLoader__.load({
       .llmcl-number { max-width: 180px; font-variant-numeric: tabular-nums; }
       .llmcl-limits { display: flex; flex-direction: column; gap: 8px; }
       .llmcl-row { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, minmax(0, 108px)) auto; gap: 8px; align-items: end; }
+      .llmcl-scope { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
       .llmcl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
       .llmcl-button { border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); padding: 6px 10px; font: inherit; cursor: pointer; }
       .llmcl-primary { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); font-weight: 500; }
@@ -117,7 +124,7 @@ window.__ModuleLoader__.load({
       .llmcl-status { min-height: 1.5em; font-size: 12px; color: var(--dsw-alias-label-secondary); }
       .llmcl-error { color: var(--dsw-alias-state-error-primary); }
       .llmcl-success { color: var(--dsw-alias-state-success-primary); }
-      @media (max-width: 680px) { .llmcl-row { grid-template-columns: repeat(3, minmax(0, 1fr)); } .llmcl-row > :first-child, .llmcl-row > :last-child { grid-column: 1 / -1; } }
+      @media (max-width: 680px) { .llmcl-row { grid-template-columns: repeat(3, minmax(0, 1fr)); } .llmcl-row > :first-child, .llmcl-row > button { grid-column: 1 / -1; } }
     `
 
     function toDraft(value) {
@@ -125,7 +132,8 @@ window.__ModuleLoader__.load({
       const limits = source.limits !== null && typeof source.limits === 'object' ? source.limits : {}
       const rpmLimits = source.rpmLimits ?? {}
       const tpmLimits = source.tpmLimits ?? {}
-      const providers = new Set([...Object.keys(limits), ...Object.keys(rpmLimits), ...Object.keys(tpmLimits)])
+      const perModel = source.perModel ?? {}
+      const providers = new Set([...Object.keys(limits), ...Object.keys(rpmLimits), ...Object.keys(tpmLimits), ...Object.keys(perModel)])
       return {
         defaultRpm: String(source.defaultRpm ?? ''),
         defaultTpm: String(source.defaultTpm ?? ''),
@@ -133,10 +141,11 @@ window.__ModuleLoader__.load({
         scheduling: source.scheduling === 'fair' ? 'fair' : 'fifo',
         rows: [...providers].map(provider => ({
           provider,
+          perModel: Object.hasOwn(perModel, provider) ? perModel[provider] : undefined,
           limit: Object.hasOwn(limits, provider) ? String(limits[provider] ?? '') : '',
           rpm: Object.hasOwn(rpmLimits, provider) ? String(rpmLimits[provider] ?? '') : '',
           tpm: Object.hasOwn(tpmLimits, provider) ? String(tpmLimits[provider] ?? '') : '',
-        })).filter(row => row.limit || row.rpm || row.tpm),
+        })).filter(row => row.limit || row.rpm || row.tpm || row.perModel !== undefined),
       }
     }
 
@@ -159,13 +168,15 @@ window.__ModuleLoader__.load({
       const entries = []
       const rpmEntries = []
       const tpmEntries = []
+      const modelEntries = []
       const providers = new Set()
       for (let index = 0; index < draft.rows.length; index += 1) {
         const row = draft.rows[index]
         const provider = row.provider.trim()
         if (provider === '') return { error: { key: 'providerRequired', area: 'provider', index } }
         if (providers.has(provider)) return { error: { key: 'duplicateProvider', area: 'provider', index } }
-        if (!row.limit.trim() && !row.rpm.trim() && !row.tpm.trim()) return { error: { key: 'missingLimit', area: 'limit', index } }
+        if (row.perModel !== undefined) modelEntries.push([provider, row.perModel])
+        else if (!row.limit.trim() && !row.rpm.trim() && !row.tpm.trim()) return { error: { key: 'missingLimit', area: 'limit', index } }
         if (row.limit.trim()) {
           const value = parsePositive(row.limit)
           if (value === null) return { error: { key: 'invalidLimit', area: 'limit', index } }
@@ -192,6 +203,7 @@ window.__ModuleLoader__.load({
         defaultTpm,
         rpmLimits: Object.fromEntries(rpmEntries),
         tpmLimits: Object.fromEntries(tpmEntries),
+        perModel: Object.fromEntries(modelEntries),
         scheduling,
       }
     }
@@ -298,6 +310,7 @@ window.__ModuleLoader__.load({
               : { op: 'set', path: ['defaultTpm'], value: checked.defaultTpm },
             { op: 'set', path: ['rpmLimits'], value: checked.rpmLimits },
             { op: 'set', path: ['tpmLimits'], value: checked.tpmLimits },
+            { op: 'set', path: ['perModel'], value: checked.perModel },
             { op: 'set', path: ['scheduling'], value: checked.scheduling },
           ]
           const accepted = await form.mutate(operations, form.state.revision)
@@ -437,6 +450,18 @@ window.__ModuleLoader__.load({
                   'aria-label': `${t('removeProvider')} ${providerName}`,
                   onClick: () => edit({ ...draft, rows: draft.rows.filter((_, itemIndex) => itemIndex !== index) }),
                 }, t('removeProvider')),
+                h('label', { className: 'llmcl-scope' },
+                  h('input', {
+                    type: 'checkbox', role: 'switch', checked: row.perModel === true, disabled,
+                    'aria-label': `${t('perModel')} ${providerName}`,
+                    onChange: event => edit({
+                      ...draft,
+                      rows: draft.rows.map((item, i) => i === index ? { ...item, perModel: event.target.checked } : item),
+                    }),
+                  }),
+                  t('perModel'),
+                  h('span', { className: 'llmcl-hint' }, t(row.perModel ? 'separateHint' : 'sharedHint')),
+                ),
               )
             }),
           h('div', null,

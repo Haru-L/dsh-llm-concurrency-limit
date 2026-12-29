@@ -1,5 +1,5 @@
 /**
- * 按 DSH provider 路由限制模型请求并发数、RPM 和 TPM。超过上限的请求在 provider
+ * 按 DSH provider 路由或模型限制模型请求并发数、RPM 和 TPM。超过上限的请求在 provider
  * 自己的队列中等待；失败重试由 DSH 的 llm-retry 插件负责。
  */
 
@@ -19,6 +19,7 @@ export const Config = z.object({
   defaultTpm: createPositiveLimit().volatile(),
   rpmLimits: z.dict(createPositiveLimit()).default({}).volatile(),
   tpmLimits: z.dict(createPositiveLimit()).default({}).volatile(),
+  perModel: z.dict(z.boolean().required()).default({}).volatile(),
   scheduling: z.union(['fifo', 'fair']).default('fifo').volatile(),
 })
 
@@ -46,7 +47,7 @@ function unwrapConfigValue(value) {
     : value
 }
 
-function readLimits(label, input, messages) {
+function readLimits(label, input, messages, validate) {
   const rawLimits = unwrapConfigValue(input) ?? {}
   if (typeof rawLimits !== 'object' || Array.isArray(rawLimits)) {
     throw new TypeError(format(messages().mapping, { label }))
@@ -57,8 +58,8 @@ function readLimits(label, input, messages) {
     if (provider.trim() === '') {
       throw new TypeError(format(messages().emptyId, { label }))
     }
-    if (rawValue == null) continue
-    limits.set(provider, readLimit(`${label}[${JSON.stringify(provider)}]`, rawValue, messages))
+    if (rawValue == null && !validate) continue
+    limits.set(provider, (validate ?? readLimit)(`${label}[${JSON.stringify(provider)}]`, rawValue, messages))
   }
   return limits
 }
@@ -69,7 +70,7 @@ function resolveConfig(input, messages) {
     throw new TypeError(messages().config)
   }
   for (const key of Object.keys(config)) {
-    if (!['limits', 'defaultLimit', 'rpmLimits', 'defaultRpm', 'tpmLimits', 'defaultTpm', 'scheduling'].includes(key)) {
+    if (!['limits', 'defaultLimit', 'rpmLimits', 'defaultRpm', 'tpmLimits', 'defaultTpm', 'perModel', 'scheduling'].includes(key)) {
       throw new TypeError(format(messages().unknown, { key }))
     }
   }
@@ -88,6 +89,10 @@ function resolveConfig(input, messages) {
     defaultTpm: defaultTpm == null ? undefined : readLimit('defaultTpm', defaultTpm, messages),
     rpmLimits: readLimits('rpmLimits', config.rpmLimits, messages),
     tpmLimits: readLimits('tpmLimits', config.tpmLimits, messages),
+    perModel: readLimits('perModel', config.perModel, messages, (label, value) => {
+      if (typeof value !== 'boolean') throw new TypeError(format(messages().boolean, { label }))
+      return value
+    }),
     scheduling,
   }
 }
@@ -96,7 +101,7 @@ const minuteMs = 60_000
 
 function expireStarts(gate, now) {
   let expired = 0
-  while (expired < gate.starts.length && gate.starts[expired] <= now - minuteMs) expired += 1
+  while (expired < gate.starts.length && gate.starts[expired].time <= now - minuteMs) expired += 1
   if (expired) gate.starts.splice(0, expired)
 }
 
@@ -123,36 +128,72 @@ function expireTokens(tokens, now) {
   if (expired) tokens.records.splice(0, expired)
 }
 
-function makeGate() {
-  return { active: 0, starts: [], pending: 0, timer: undefined, waiters: [], lastSessionId: null }
+// undefined 表示共享队列，null 表示缺少模型 ID，避免与实际模型名冲突。
+function gateFor(group, model) {
+  const key = group.perModel ? model : undefined
+  let gate = group.gates.get(key)
+  if (!gate) {
+    gate = {
+      active: new Set(), starts: [], pending: 0, waiters: [], lastSessionId: null,
+      tokens: { used: 0, reserved: 0, records: [] },
+    }
+    group.gates.set(key, gate)
+  }
+  return gate
+}
+
+function regroup(group, perModel) {
+  const previous = group.gates
+  group.perModel = perModel
+  group.gates = new Map()
+  for (const old of previous.values()) {
+    clearTimeout(old.timer)
+    for (const waiter of old.waiters) {
+      waiter.gate = gateFor(group, waiter.model)
+      waiter.gate.waiters.push(waiter)
+    }
+    // 已放行的请求可能还在等待异步迭代器恢复。后续启动和结算都要读取新队列。
+    for (const ticket of old.active) {
+      const gate = gateFor(group, ticket.model)
+      ticket.gate = gate
+      gate.active.add(ticket)
+      if (ticket.pending) gate.pending++
+      gate.tokens.reserved += ticket.amount
+    }
+    for (const start of old.starts) gateFor(group, start.model).starts.push(start)
+    for (const record of old.tokens.records) {
+      const tokens = gateFor(group, record.model).tokens
+      tokens.records.push(record)
+      tokens.used += record.amount
+    }
+  }
+  if (!perModel) {
+    const gate = gateFor(group)
+    gate.waiters.sort((a, b) => a.order - b.order)
+    gate.starts.sort((a, b) => a.time - b.time)
+    gate.tokens.records.sort((a, b) => a.time - b.time)
+  }
 }
 
 function createLimiter(readConfig, logger, messages) {
-  const gates = new Map()
+  const groups = new Map()
+  let config = readConfig()
+  let order = 0
   let disposed = false
   const debug = (message, ...args) => {
     if (typeof logger?.debug === 'function') logger.debug(message, ...args)
   }
 
   function limitsFor(provider) {
-    const { defaultLimit, limits, defaultRpm, rpmLimits, defaultTpm, tpmLimits } = readConfig()
+    const { defaultLimit, limits, defaultRpm, rpmLimits, defaultTpm, tpmLimits } = config
     const limit = limits.get(provider) ?? defaultLimit
     const rpm = rpmLimits.get(provider) ?? defaultRpm
     const tpm = tpmLimits.get(provider) ?? defaultTpm
     if (limit !== undefined || rpm !== undefined || tpm !== undefined) return { limit, rpm, tpm }
   }
 
-  function gateFor(provider) {
-    let gate = gates.get(provider)
-    if (gate === undefined) {
-      gate = makeGate()
-      gates.set(provider, gate)
-    }
-    return gate
-  }
-
   function peekNext(gate) {
-    if (readConfig().scheduling !== 'fair') return gate.waiters[0]
+    if (config.scheduling !== 'fair') return gate.waiters[0]
     let candidates = gate.waiters.filter(waiter => waiter.priority === 0)
     if (candidates.length === 0) candidates = gate.waiters
     return candidates.find(candidate => candidate.sessionId !== gate.lastSessionId) ?? candidates[0]
@@ -171,17 +212,17 @@ function createLimiter(readConfig, logger, messages) {
     const now = Date.now()
     if (rpm === undefined) gate.starts.length = 0
     else expireStarts(gate, now)
-    if (tpm === undefined) gate.tokens = undefined
-    else {
-      gate.tokens ??= { used: 0, reserved: 0, records: [] }
-      expireTokens(gate.tokens, now)
+    if (tpm === undefined && (gate.tokens.used || gate.tokens.reserved)) {
+      for (const ticket of gate.active) ticket.amount = 0
+      gate.tokens = { used: 0, reserved: 0, records: [] }
     }
-    const tokens = gate.tokens
-    while (gate.active < limit && gate.waiters.length > 0) {
+    const tokens = tpm === undefined ? undefined : gate.tokens
+    if (tokens) expireTokens(tokens, now)
+    while (gate.active.size < limit && gate.waiters.length > 0) {
       // 已放行但尚未恢复执行的请求先预留额度，真正启动时再记时间。
       if (rpm !== undefined && gate.starts.length + gate.pending >= rpm) {
         if (gate.pending === 0) {
-          const expiresAt = gate.starts[gate.starts.length - rpm] + minuteMs
+          const expiresAt = gate.starts[gate.starts.length - rpm].time + minuteMs
           gate.timer = setTimeout(() => pump(provider, gate), expiresAt - now)
         }
         break
@@ -206,30 +247,42 @@ function createLimiter(readConfig, logger, messages) {
       }
       dequeue(gate, waiter)
       if (tokens) tokens.reserved += amount
-      gate.active += 1
-      gate.pending += 1
-      gate.lastSessionId = waiter.sessionId
-      waiter.resolve({ tokens, amount })
+      admit(gate, waiter, amount)
     }
   }
 
-  function acquire(provider, gate, options) {
+  function admit(gate, waiter, amount) {
+    const ticket = { gate, model: waiter.model, amount, pending: true }
+    gate.active.add(ticket)
+    gate.pending++
+    gate.lastSessionId = waiter.sessionId
+    waiter.resolve(ticket)
+  }
+
+  function acquire(provider, model, options) {
+    let group = groups.get(provider)
+    if (!group) {
+      group = { perModel: config.perModel.get(provider) ?? false, gates: new Map() }
+      groups.set(provider, group)
+    }
+    const gate = gateFor(group, model)
     const { signal } = options
     if (signal?.aborted) return Promise.reject(signal.reason)
     return new Promise((resolve, reject) => {
       let estimate
       const waiter = {
-        resolve, reject, signal, onAbort: undefined,
+        gate, model, order: order++, resolve, reject, signal, onAbort: undefined,
         enqueuedAt: Date.now(),
         sessionId: typeof options.sessionId === 'string' ? options.sessionId : null,
         priority: options.purpose === undefined ? 0 : 1,
         estimate: () => estimate ??= estimateTokens(options),
       }
       waiter.onAbort = () => {
+        const { gate } = waiter
         const index = gate.waiters.indexOf(waiter)
         if (index === -1) return
         gate.waiters.splice(index, 1)
-        debug(`llm-concurrency-limit: aborted provider=${provider} active=${gate.active} queued=${gate.waiters.length}`)
+        debug(`llm-concurrency-limit: aborted provider=${provider} active=${gate.active.size} queued=${gate.waiters.length}`)
         pump(provider, gate)
         reject(signal.reason)
       }
@@ -237,11 +290,11 @@ function createLimiter(readConfig, logger, messages) {
       gate.waiters.push(waiter)
       pump(provider, gate)
       if (gate.waiters.length === 0) return
-      debug(`llm-concurrency-limit: queued provider=${provider} active=${gate.active} queued=${gate.waiters.length}`)
+      debug(`llm-concurrency-limit: queued provider=${provider} active=${gate.active.size} queued=${gate.waiters.length}`)
     })
   }
 
-  async function* runLimited(provider, gate, options, next) {
+  async function* runLimited(provider, options, next) {
     if (disposed || !limitsFor(provider)) {
       for await (const chunk of next()) yield chunk
       return
@@ -249,34 +302,38 @@ function createLimiter(readConfig, logger, messages) {
 
     const signal = options.signal
     const startedAt = Date.now()
-    const reservation = await acquire(provider, gate, options)
+    const model = typeof options.model === 'string' && options.model.trim() ? options.model : null
+    const ticket = await acquire(provider, model, options)
     let actual
     let started = false
-    gate.pending -= 1
+    ticket.pending = false
+    ticket.gate.pending--
     try {
+      const { gate } = ticket
       signal?.throwIfAborted()
       if (!disposed && limitsFor(provider)?.rpm !== undefined) {
-        gate.starts.push(Date.now())
+        gate.starts.push({ model, time: Date.now() })
         if (gate.waiters.length && !gate.pending) pump(provider, gate)
       }
-      debug(`llm-concurrency-limit: acquired provider=${provider} waitedMs=${Date.now() - startedAt} active=${gate.active} queued=${gate.waiters.length}`)
+      debug(`llm-concurrency-limit: acquired provider=${provider} waitedMs=${Date.now() - startedAt} active=${gate.active.size} queued=${gate.waiters.length}`)
       started = true
       for await (const chunk of next()) {
-        if (reservation?.tokens && chunk?.type === 'usage') actual = usageTokens(chunk.usage) ?? actual
+        if (ticket.amount && chunk?.type === 'usage') actual = usageTokens(chunk.usage) ?? actual
         yield chunk
       }
     } finally {
-      if (reservation?.tokens && reservation.tokens === gate.tokens && !disposed) {
-        const { tokens, amount } = reservation
+      const { gate, amount } = ticket
+      if (amount && !disposed) {
+        const { tokens } = gate
         tokens.reserved -= amount
         if (started) {
           const consumed = actual ?? amount
           tokens.used += consumed
-          tokens.records.push({ time: Date.now(), amount: consumed })
+          tokens.records.push({ model, time: Date.now(), amount: consumed })
         }
       }
-      gate.active -= 1
-      debug(`llm-concurrency-limit: released provider=${provider} active=${gate.active} queued=${gate.waiters.length}`)
+      gate.active.delete(ticket)
+      debug(`llm-concurrency-limit: released provider=${provider} active=${gate.active.size} queued=${gate.waiters.length}`)
       pump(provider, gate)
     }
   }
@@ -286,63 +343,76 @@ function createLimiter(readConfig, logger, messages) {
     if (typeof provider !== 'string') return next()
     if (disposed) return next()
     if (!limitsFor(provider)) return next()
-    return runLimited(provider, gateFor(provider), options, next)
+    return runLimited(provider, options, next)
   }
 
   function handleConfigChange() {
     if (disposed) return
-    for (const [provider, gate] of gates) pump(provider, gate)
+    config = readConfig()
+    for (const [provider, group] of groups) {
+      const perModel = config.perModel.get(provider) ?? false
+      if (group.perModel !== perModel) regroup(group, perModel)
+      for (const gate of group.gates.values()) pump(provider, gate)
+    }
   }
 
   function releaseQueued() {
     if (disposed) return
     disposed = true
     let count = 0
-    for (const gate of gates.values()) {
-      clearTimeout(gate.timer)
-      gate.starts.length = 0
-      while (gate.waiters.length > 0) {
-        const waiter = gate.waiters.shift()
-        if (waiter.signal?.aborted) {
-          waiter.reject(waiter.signal.reason)
-          continue
+    for (const group of groups.values()) {
+      for (const gate of group.gates.values()) {
+        clearTimeout(gate.timer)
+        gate.starts.length = 0
+        while (gate.waiters.length > 0) {
+          const waiter = gate.waiters.shift()
+          if (waiter.signal?.aborted) {
+            waiter.reject(waiter.signal.reason)
+            continue
+          }
+          waiter.signal?.removeEventListener('abort', waiter.onAbort)
+          admit(gate, waiter, 0)
+          count += 1
         }
-        waiter.signal?.removeEventListener('abort', waiter.onAbort)
-        gate.active += 1
-        gate.lastSessionId = waiter.sessionId
-        gate.pending += 1
-        waiter.resolve()
-        count += 1
       }
     }
     if (count > 0) debug(`llm-concurrency-limit: released queued requests on dispose count=${count}`)
   }
 
   function snapshot() {
-    const { defaultLimit, limits, defaultRpm, rpmLimits, defaultTpm, tpmLimits, scheduling } = readConfig()
-    const providers = new Set([...limits.keys(), ...rpmLimits.keys(), ...tpmLimits.keys(), ...gates.keys()])
+    const { defaultLimit, limits, defaultRpm, rpmLimits, defaultTpm, tpmLimits, perModel, scheduling } = config
+    const providers = new Set([...limits.keys(), ...rpmLimits.keys(), ...tpmLimits.keys(), ...perModel.keys(), ...groups.keys()])
+    const now = Date.now()
     return {
       scheduling,
       defaultLimit: defaultLimit ?? null,
       defaultRpm: defaultRpm ?? null,
       defaultTpm: defaultTpm ?? null,
       providers: [...providers].sort().map(provider => {
-        const gate = gates.get(provider)
-        if (gate) expireStarts(gate, Date.now())
-        if (gate?.tokens) expireTokens(gate.tokens, Date.now())
-        const waiters = gate?.waiters ?? []
-        return {
-          provider,
+        const caps = {
           limit: limits.get(provider) ?? defaultLimit ?? null,
           rpmLimit: rpmLimits.get(provider) ?? defaultRpm ?? null,
-          rpmUsed: gate?.starts.length ?? 0,
           tpmLimit: tpmLimits.get(provider) ?? defaultTpm ?? null,
-          tpmUsed: gate?.tokens?.used ?? 0,
-          tpmReserved: gate?.tokens?.reserved ?? 0,
-          active: gate?.active ?? 0,
-          queued: waiters.length,
-          oldestWaitMs: waiters.length === 0 ? null : Math.max(0, Date.now() - waiters[0].enqueuedAt),
         }
+        const separate = perModel.get(provider) ?? false
+        const summary = {
+          provider, ...(separate ? { perModel: true, models: [], limit: null, rpmLimit: null, tpmLimit: null } : caps),
+          rpmUsed: 0, tpmUsed: 0, tpmReserved: 0, active: 0, queued: 0, oldestWaitMs: null,
+        }
+        for (const [model, gate] of groups.get(provider)?.gates ?? []) {
+          expireStarts(gate, now)
+          expireTokens(gate.tokens, now)
+          const counts = {
+            rpmUsed: gate.starts.length, tpmUsed: gate.tokens.used, tpmReserved: gate.tokens.reserved,
+            active: gate.active.size, queued: gate.waiters.length,
+          }
+          const oldestWaitMs = counts.queued ? Math.max(0, now - gate.waiters[0].enqueuedAt) : null
+          if (separate) summary.models.push({ model, ...caps, ...counts, oldestWaitMs })
+          for (const [key, value] of Object.entries(counts)) summary[key] += value
+          if (counts.queued) summary.oldestWaitMs = Math.max(summary.oldestWaitMs ?? 0, oldestWaitMs)
+        }
+        if (separate) summary.models.sort((a, b) => (a.model ?? '').localeCompare(b.model ?? ''))
+        return summary
       }),
     }
   }
@@ -358,10 +428,10 @@ function formatSnapshot(snapshot, text) {
     defaultTpm: snapshot.defaultTpm ?? text.unlimited,
   })]
   if (snapshot.providers.length === 0) lines.push(text.empty)
-  for (const provider of snapshot.providers) {
+  function appendStatus(provider, label) {
     const { oldestWaitMs, rpmLimit, tpmLimit, tpmUsed, tpmReserved } = provider
     lines.push(format(text.status, {
-      provider: provider.provider,
+      provider: label,
       limit: provider.limit ?? text.unlimited,
       active: provider.active,
       queued: provider.queued,
@@ -374,6 +444,14 @@ function formatSnapshot(snapshot, text) {
     })
     lines.push(`  ${tokens}`)
   }
+  for (const provider of snapshot.providers) {
+    if (provider.perModel) {
+      lines.push(format(text.perModel, provider))
+      for (const entry of provider.models) appendStatus(entry, `  ${entry.model ?? text.unknownModel}`)
+    } else {
+      appendStatus(provider, provider.provider)
+    }
+  }
   return lines.join('\n')
 }
 
@@ -384,7 +462,6 @@ function formatSnapshot(snapshot, text) {
 export function apply(ctx, config) {
   const messages = () => hostMessages(ctx)
   const readConfig = () => resolveConfig(config, messages)
-  readConfig()
   const limiter = createLimiter(readConfig, ctx.logger, messages)
 
   ctx.provide('llmConcurrencyLimit', Object.freeze({

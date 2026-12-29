@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-Limit concurrent requests, requests per minute (RPM) and tokens per minute (TPM) for each DeepSeek Harness (DSH) provider route. Requests wait in a separate queue for each provider until all configured limits allow them to start.
+Limit concurrent requests, requests per minute (RPM) and tokens per minute (TPM) for each DeepSeek Harness (DSH) provider route. Queues are shared by provider by default. Individual providers can use separate queues per model.
 
 ## Installation
 
@@ -11,7 +11,7 @@ Supports DSH `^0.3.0-rc.4 || ^0.4.0-rc.1`, including stable 0.4.0.
 Download the plugin archive (`.tgz`) from [GitHub Releases](https://github.com/Haru-L/dsh-llm-concurrency-limit/releases). Replace `web` with your target profile in the command below. For Desktop, use the in-app plugin manager.
 
 ```sh
-dsh plugin --profile web add ./dsh-llm-concurrency-limit-1.2.1.tgz
+dsh plugin --profile web add ./dsh-llm-concurrency-limit-1.3.0.tgz
 ```
 
 All limits are off by default. The configuration page follows the DSH interface language. Commands and errors use the explicit DSH language preference or, if unset, the host system locale. Languages other than Chinese fall back to English.
@@ -49,9 +49,22 @@ You can also edit the active profile's `cordis.patch.yml` directly. The desktop 
 
 Here, `deepseek-account` allows one active request, 20 starts per minute and a budget of 1,800,000 TPM. Each other provider allows two active requests and 60 starts per minute with no TPM limit. Invalid updates leave existing limits in place. If a YAML error prevents the plugin from loading, requests bypass it. Check the plugin row for diagnostics.
 
+### Separate limits per model
+
+Enable **Separate limits per model** on a provider row, or add the following under `config` in the example above.
+
+```yaml
+    perModel:
+      deepseek-account: true
+```
+
+Each model gets the full concurrency, RPM and TPM limits. Leave all three blank to inherit the defaults. In the example, two models together can run two concurrent requests, start 40 requests per minute and use 3,600,000 TPM. **Keep this off for account-wide quotas** by omitting the entry or setting it to `false`.
+
+Queues use `options.model` as supplied. Aliases count separately. Missing IDs share one unknown-model queue within the provider. Switching modes preserves waiting order, active requests, RPM history, TPM reservations and settled usage. If merging exceeds a limit, active streams continue and new requests wait for capacity. FIFO and fair scheduling apply within each queue.
+
 ## Queue behavior
 
-- All sessions in one DSH process share each provider's limits. Every call through `llm/stream` counts, including in-process subagents, titles and summaries. External agents and other DSH processes have separate accounting. There is no daily quota.
+- All sessions in one DSH process share the limits of each queue. Every call through `llm/stream` counts, including in-process subagents, titles and summaries. External agents and other DSH processes have separate accounting. There is no daily quota.
 - Requests join the queue when stream consumption begins. Waiting consumes no quota. There is no queue timeout or separate waiting indicator. Stop the operation to cancel through its `AbortSignal`.
 - A concurrency slot stays occupied until iteration ends, fails or closes, even after a finish chunk. Each start counts toward RPM for 60 seconds, including failed or cancelled calls. Bursts are allowed. The DSH `llm-retry` plugin handles eligible agent retries. Backoff holds no slot, and each retry queues again.
 - Changing RPM or TPM preserves the corresponding window. Turning a limit off clears its history. Re-enabling it counts newly admitted requests. Disabling or reloading the plugin releases queued requests immediately and lets active calls finish. A new instance starts with fresh counters.
@@ -94,7 +107,7 @@ ctx.get('llmConcurrencyLimit').snapshot()
 // }
 ```
 
-A null limit means unlimited. Disabled counters report zero. Host debug logs include provider IDs, queue sizes and timing without prompts, responses or tool arguments.
+In separate mode the command lists each model. The provider snapshot includes `perModel: true` and a `models` array with individual limits, counters and model IDs (`model: null` for unknown). Provider totals have no additional cap. Shared queues retain the original snapshot shape. A null limit means unlimited. Disabled counters report zero. Host debug logs include provider IDs, queue sizes and timing without prompts, responses or tool arguments.
 
 ## Development
 
@@ -107,7 +120,7 @@ The first command runs unit and configuration UI tests. Integration tests use re
 
 ## Releases
 
-Push a tag matching `v` plus the exact `package.json` version, for example `v1.2.1`. The [release workflow](.github/workflows/release.yml) runs unit tests, checks the tag and publishes three assets to GitHub Releases. It needs Contents write access. Run integration tests locally before tagging.
+Push a tag matching `v` plus the exact `package.json` version, for example `v1.3.0`. The [release workflow](.github/workflows/release.yml) runs unit tests, checks the tag and publishes three assets to GitHub Releases. It needs Contents write access. Run integration tests locally before tagging.
 
 - `dsh-llm-concurrency-limit-<version>.tgz` contains the installable plugin built with `pnpm pack`.
 - `dsh-llm-concurrency-limit-<version>-source.tar.gz` contains the tagged source from `git archive`.

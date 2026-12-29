@@ -90,6 +90,7 @@ test('配置页可编辑默认上限、provider 上限与调度方式并提交�
         limits: { 'deepseek-account': 1 },
         rpmLimits: { 'deepseek-account': 4, other: 5 },
         tpmLimits: { third: 100000 },
+        perModel: { inherited: true, other: true },
         scheduling: 'fifo',
       },
       base: undefined,
@@ -120,6 +121,11 @@ test('配置页可编辑默认上限、provider 上限与调度方式并提交�
   assert.equal(limitInput.value, '1')
 
   assert.match(container.textContent, /建议预留 10% 安全余量.*1800000/)
+  const switches = container.querySelectorAll('[role="switch"]')
+  assert.deepEqual([...switches].map(input => input.checked), [false, true, false, true])
+  await act(async () => switches[0].click())
+  await act(async () => switches[1].click())
+  assert.match(container.textContent, /每个模型分别享有/)
   const tpmInput = container.querySelector('[aria-label="TPM #3"]')
   assert.equal(tpmInput.value, '100000')
   await act(async () => changeInput(tpmInput, '0'))
@@ -166,6 +172,7 @@ test('配置页可编辑默认上限、provider 上限与调度方式并提交�
     { op: 'set', path: ['defaultTpm'], value: 1800000 },
     { op: 'set', path: ['rpmLimits'], value: { other: 5 } },
     { op: 'set', path: ['tpmLimits'], value: { third: 90000 } },
+    { op: 'set', path: ['perModel'], value: { 'deepseek-account': true, other: false, inherited: true } },
     { op: 'set', path: ['scheduling'], value: 'fair' },
   ]])
   assert.match(container.textContent, /已保存/)

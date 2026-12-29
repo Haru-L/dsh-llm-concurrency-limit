@@ -481,3 +481,19 @@ test('真实 LlmRuntime 透传 usage，TPM 结算后阻止下一次调用', asyn
   await assert.rejects(waiting, /取消等待/)
   assert.equal(status().tpmUsed, 1100)
 })
+
+test('真实 llm.stream 按模型分配独立并发、RPM 和 TPM', async t => {
+  const { ctx, llm, adapter } = await setup(t, {
+    perModel: { fake: true }, defaultLimit: 1, defaultRpm: 2, defaultTpm: 10000,
+  })
+  await Promise.all(['flash', 'flash', 'pro', 'pro'].map(model => collect(llm.stream({ ...request(), model }))))
+  assert.equal(adapter.maxActive, 2)
+  const provider = ctx.get('llmConcurrencyLimit').snapshot().providers[0]
+  assert.equal(provider.rpmUsed, 4)
+  assert.deepEqual(provider.models.map(item => item.model).sort(), ['flash', 'pro'])
+  for (const item of provider.models) {
+    assert.equal(item.rpmUsed, 2)
+    assert.ok(item.tpmUsed >= 8192 && item.tpmUsed < 10000)
+    assert.equal(item.tpmReserved, 0)
+  }
+})

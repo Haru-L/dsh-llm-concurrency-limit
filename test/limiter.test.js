@@ -571,6 +571,9 @@ test('配置非法时插件在注册监听前失败', () => {
     { rpmLimits: { alpha: 1.5 } },
     { rpmLimits: { ' ': 1 } },
     { rpmLimits: [] },
+    { perModel: { alpha: 'true' } },
+    { perModel: { alpha: null } },
+    { perModel: { ' ': true } },
     { scheduling: 'lifo' },
     { unknown: true },
   ]
@@ -745,4 +748,90 @@ test('命令和错误跟随 DSH 语言偏好，未知语言回退英文', async 
   assert.match(command.handler().text, /defaultTpm=10/)
   await assert.rejects(run(), /exceed TPM limit 10/)
   assert.throws(() => setup({ defaultLimit: 0 }), /positive integer/)
+})
+
+test('切换模式保留在途、待启动、排队和取消信息，合并后按到达顺序放行', async () => {
+  const perModel = volatileCell({})
+  const h = setup({ defaultLimit: 1, defaultRpm: 10, defaultTpm: 50000, perModel })
+  const status = () => h.snapshot().providers[0]
+  const toggle = enabled => {
+    perModel.set({ p: enabled })
+    h.emitConfigChange()
+  }
+  const log = []
+  const hold = deferred()
+  const run = (model, id, signal) => collect(h.stream({ provider: 'p', model, signal }, async function* () {
+    log.push(id)
+    await hold.promise
+    yield { type: 'usage', usage: { totalTokens: 100 } }
+  }))
+  const a = run('a', 1)
+  const b = run('b', 2)
+  const controller = new AbortController()
+  const cancelled = run('a', 3, controller.signal)
+  const b2 = run('b', 4)
+  const a2 = run('a', 5)
+  assert.equal(status().queued, 4)
+  toggle(true)
+  assert.equal(status().active, 2)
+  assert.equal(status().queued, 3)
+  await nextTurn()
+  assert.deepEqual(log, [1, 2])
+  assert.deepEqual(status().models.map(m => [m.model, m.rpmUsed, m.tpmReserved]), [['a', 1, 4097], ['b', 1, 4097]])
+  toggle(false)
+  controller.abort(new Error('cancel'))
+  await assert.rejects(cancelled, /cancel/)
+  assert.equal(status().queued, 2)
+  assert.equal(status().tpmReserved, 8194)
+  hold.resolve()
+  await Promise.all([a, b, a2, b2])
+  assert.deepEqual(log, [1, 2, 4, 5])
+  assert.equal(status().active, 0)
+  assert.equal(status().tpmReserved, 0)
+  toggle(true)
+  assert.deepEqual(status().models.map(m => [m.rpmUsed, m.tpmUsed]), [[2, 200], [2, 200]])
+  assert.match(h.commands[0].handler().text, /p \[per model\][\s\S]*a: limit=1[\s\S]*b: limit=1/)
+  perModel.set({ p: 1 })
+  assert.throws(() => h.emitConfigChange(), /boolean/)
+  assert.equal(status().perModel, true)
+})
+
+for (const dimension of ['defaultRpm', 'defaultTpm']) {
+  test(`${dimension} 独立额度耗尽不影响其他模型，合并后等待所有超额记录到期`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+    const perModel = volatileCell({ p: true })
+    const h = setup({ perModel, [dimension]: dimension === 'defaultRpm' ? 1 : 5000 })
+    const run = model => collect(h.stream({ provider: 'p', model }, () => ['ok']))
+    await run('a')
+    const second = run('a')
+    t.mock.timers.tick(10000)
+    await run('b')
+    perModel.set({})
+    h.emitConfigChange()
+    t.mock.timers.tick(59999)
+    await nextTurn()
+    assert.equal(h.snapshot().providers[0].queued, 1)
+    t.mock.timers.tick(1)
+    await second
+    assert.equal(h.snapshot().providers[0].queued, 0)
+  })
+}
+
+test('fair 独立队列区分未知模型和同名字符串，其他供应商仍共享', async () => {
+  const h = setup({ defaultLimit: 1, scheduling: 'fair', perModel: { p: true, q: false } })
+  const hold = deferred()
+  const log = []
+  const run = (provider, model, id, purpose) => collect(h.stream(
+    { provider, model, sessionId: id, purpose }, () => gatedStream(id, log, hold),
+  ))
+  const jobs = [
+    run('p', undefined, 'first'), run('p', '', 'bg', 'title'), run('p', null, 'interactive'),
+    run('p', 'null', 'named'), run('q', 'null', 'other'), run('q', 'b', 'shared'),
+  ]
+  await nextTurn()
+  assert.deepEqual(h.snapshot().providers.map(p => [p.active, p.queued]), [[2, 2], [1, 1]])
+  assert.match(h.commands[0].handler().text, /Unknown model/)
+  hold.resolve()
+  await Promise.all(jobs)
+  assert.ok(log.indexOf('start:interactive') < log.indexOf('start:bg'))
 })
